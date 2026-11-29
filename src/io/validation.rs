@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, anyhow, ensure};
-use regex::Regex;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::Path,
@@ -7,39 +6,47 @@ use std::{
 
 use crate::dns::DEFAULT_DNS_PORT;
 use crate::network::check;
-use std::sync::LazyLock;
-
-static DOMAIN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    // Label rules: start with alnum/underscore, can contain hyphens in middle, end with alnum/underscore
-    // Each label 1-63 chars, TLD must be 2+ alpha chars
-    Regex::new(r"^(?:[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?\.)+[a-zA-Z]{2,}\.?$").unwrap()
-});
 
 const MAX_LABEL_LENGTH: usize = 63;
 const MAX_DOMAIN_LENGTH: usize = 253;
+
+fn is_valid_domain_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_LABEL_LENGTH {
+        return false;
+    }
+
+    let is_edge = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_mid = |b: u8| is_edge(b) || b == b'-';
+
+    is_edge(bytes[0])
+        && is_edge(bytes[bytes.len() - 1])
+        && (bytes.len() <= 2 || bytes[1..bytes.len() - 1].iter().copied().all(is_mid))
+}
+
+fn is_valid_domain(input: &str) -> bool {
+    let domain = input.strip_suffix('.').unwrap_or(input);
+    if domain.is_empty() || domain.len() > MAX_DOMAIN_LENGTH {
+        return false;
+    }
+
+    let Some((prefix, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+
+    if !(2..=MAX_LABEL_LENGTH).contains(&tld.len()) || !tld.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    }
+
+    prefix.split('.').all(is_valid_domain_label)
+}
 
 pub fn validate_target(input: &str) -> Result<String> {
     let input = input.trim();
 
     // Check for valid domain name
-    if DOMAIN_REGEX.is_match(input) {
-        // Validate total domain length
-        let domain_without_trailing_dot = input.trim_end_matches('.');
-        if domain_without_trailing_dot.len() > MAX_DOMAIN_LENGTH {
-            return Err(anyhow!(
-                "Domain name exceeds maximum length of {MAX_DOMAIN_LENGTH} characters: {input}"
-            ));
-        }
-
-        // Validate individual label lengths
-        for label in domain_without_trailing_dot.split('.') {
-            if label.len() > MAX_LABEL_LENGTH {
-                return Err(anyhow!(
-                    "Domain label '{label}' exceeds maximum length of {MAX_LABEL_LENGTH} characters"
-                ));
-            }
-        }
-
+    if is_valid_domain(input) {
         // Normalize to lowercase for DNS case-insensitivity
         return Ok(input.to_lowercase());
     }
