@@ -100,12 +100,13 @@ pub struct ResolverEntry {
 
 impl ResolverEntry {
     #[must_use]
-    pub fn new(addr: SocketAddr) -> Self {
+    pub fn with_max_in_flight(addr: SocketAddr, max_in_flight: usize) -> Self {
+        let cap = max_in_flight.max(1);
         Self {
             addr,
             ewma_success_permille: AtomicU32::new(1000),
             in_flight: AtomicUsize::new(0),
-            max_in_flight: AtomicUsize::new(ResolverPool::DEFAULT_MAX_IN_FLIGHT),
+            max_in_flight: AtomicUsize::new(cap),
             ewma_latency_us: AtomicU64::new(0),
             successes: AtomicU64::new(0),
             failures: AtomicU64::new(0),
@@ -114,9 +115,7 @@ impl ResolverEntry {
             disabled_until_ms: AtomicU64::new(0),
             current_weight: AtomicI64::new(0),
             last_dispatch_us: AtomicU64::new(0),
-            in_flight_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                ResolverPool::DEFAULT_MAX_IN_FLIGHT,
-            )),
+            in_flight_semaphore: Arc::new(tokio::sync::Semaphore::new(cap)),
         }
     }
 
@@ -271,6 +270,16 @@ impl ResolverPool {
 
     #[must_use]
     pub fn new(resolvers: Vec<SocketAddr>, use_random: bool) -> Self {
+        Self::with_max_in_flight(resolvers, use_random, Self::DEFAULT_MAX_IN_FLIGHT)
+    }
+
+    #[must_use]
+    pub fn with_max_in_flight(
+        resolvers: Vec<SocketAddr>,
+        use_random: bool,
+        max_in_flight: usize,
+    ) -> Self {
+        let cap = max_in_flight.max(1);
         let mut entries = Vec::with_capacity(resolvers.len());
         let mut addr_to_index = HashMap::with_capacity(resolvers.len());
 
@@ -278,7 +287,7 @@ impl ResolverPool {
             if let std::collections::hash_map::Entry::Vacant(vacant) = addr_to_index.entry(addr) {
                 let idx = entries.len();
                 vacant.insert(idx);
-                entries.push(Arc::new(ResolverEntry::new(addr)));
+                entries.push(Arc::new(ResolverEntry::with_max_in_flight(addr, cap)));
             }
         }
 
@@ -292,6 +301,25 @@ impl ResolverPool {
                 start_instant: Instant::now(),
             }),
         }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into mode pools in Wave 4b and Wave 5")
+    )]
+    #[must_use]
+    pub fn for_transport(
+        resolvers: Vec<SocketAddr>,
+        use_random: bool,
+        protocol: &crate::network::types::TransportProtocol,
+    ) -> Self {
+        let max_in_flight = match protocol {
+            crate::network::types::TransportProtocol::UDP => Self::DEFAULT_MAX_IN_FLIGHT,
+            crate::network::types::TransportProtocol::TCP => {
+                crate::dns::async_resolver::MAX_TCP_CONNECTIONS_PER_RESOLVER
+            }
+        };
+        Self::with_max_in_flight(resolvers, use_random, max_in_flight)
     }
 
     #[inline]
@@ -1143,5 +1171,31 @@ mod tests {
             assert_eq!(pool.available_count(), 1);
             assert!(pool.select().is_some());
         }
+    }
+
+    #[test]
+    fn test_for_transport_caps_tcp_in_flight() {
+        use crate::dns::async_resolver::MAX_TCP_CONNECTIONS_PER_RESOLVER;
+        use crate::network::types::TransportProtocol;
+
+        let addr = resolver("1.1.1.1");
+
+        {
+            let udp_pool = ResolverPool::for_transport(vec![addr], false, &TransportProtocol::UDP);
+            let mut udp_permits = Vec::with_capacity(ResolverPool::DEFAULT_MAX_IN_FLIGHT);
+            for _ in 0..ResolverPool::DEFAULT_MAX_IN_FLIGHT {
+                udp_permits.push(udp_pool.try_acquire_permit(addr).unwrap());
+            }
+            assert_eq!(udp_permits.len(), ResolverPool::DEFAULT_MAX_IN_FLIGHT);
+            assert!(udp_pool.try_acquire_permit(addr).is_none());
+        }
+
+        let tcp_pool = ResolverPool::for_transport(vec![addr], false, &TransportProtocol::TCP);
+        let mut tcp_permits = Vec::with_capacity(MAX_TCP_CONNECTIONS_PER_RESOLVER);
+        for _ in 0..MAX_TCP_CONNECTIONS_PER_RESOLVER {
+            tcp_permits.push(tcp_pool.try_acquire_permit(addr).unwrap());
+        }
+        assert_eq!(tcp_permits.len(), MAX_TCP_CONNECTIONS_PER_RESOLVER);
+        assert!(tcp_pool.try_acquire_permit(addr).is_none());
     }
 }
