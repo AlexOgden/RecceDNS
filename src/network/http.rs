@@ -1,11 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into CertSearch in Wave 4 and TldExpander in Wave 5"
-    )
-)]
-
 use std::{fmt::Write as _, sync::LazyLock, time::Duration};
 
 use bytes::Bytes;
@@ -18,9 +10,9 @@ use hyper_util::{
 };
 use thiserror::Error;
 
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-pub const DEFAULT_MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
 
 static HTTPS_CLIENT: LazyLock<Client<HttpsConnector<HttpConnector>, Empty<Bytes>>> =
     LazyLock::new(|| {
@@ -62,7 +54,7 @@ pub async fn get_bytes(url: &str) -> Result<Bytes, HttpError> {
     get_bytes_with_limit(url, DEFAULT_MAX_BODY_BYTES).await
 }
 
-pub async fn get_bytes_with_limit(url: &str, max_body_bytes: usize) -> Result<Bytes, HttpError> {
+async fn get_bytes_with_limit(url: &str, max_body_bytes: usize) -> Result<Bytes, HttpError> {
     let uri: Uri = url.parse().map_err(|e| HttpError::InvalidUrl {
         url: url.to_string(),
         reason: format!("{e}"),

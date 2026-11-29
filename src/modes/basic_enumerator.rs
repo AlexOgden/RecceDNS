@@ -1,3 +1,6 @@
+use std::{collections::HashSet, net::SocketAddr};
+
+use anyhow::{Result, anyhow};
 use colored::Colorize;
 
 use crate::{
@@ -6,15 +9,10 @@ use crate::{
         error::DnsError,
         protocol::{QueryType, RData, ResourceRecord},
     },
-    io::{
-        cli::CommandArgs,
-        json::{Output, RecceOutput},
-    },
-    log_info,
+    io::{cli::CommandArgs, json::RecceOutput, logger},
+    log_error, log_info,
     timing::stats::QueryTimer,
 };
-use anyhow::Result;
-use std::{collections::HashSet, net::SocketAddr};
 
 const DEFAULT_QUERY_TYPES: &[QueryType] = &[
     QueryType::A,
@@ -27,10 +25,18 @@ const DEFAULT_QUERY_TYPES: &[QueryType] = &[
 ];
 
 pub async fn enumerate_records(cmd_args: &CommandArgs, dns_resolvers: &[SocketAddr]) -> Result<()> {
-    println!(
-        "Enumerating records for target domain: {}\n",
-        cmd_args.target.bold().bright_blue()
-    );
+    let resolver = dns_resolvers
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow!("No DNS resolvers available"))?;
+
+    if !cmd_args.quiet {
+        let clean_target = logger::sanitize_terminal(&cmd_args.target);
+        println!(
+            "Enumerating records for target domain: {}\n",
+            clean_target.as_ref().bold().bright_blue()
+        );
+    }
 
     let mut data_output = cmd_args
         .json
@@ -42,13 +48,12 @@ pub async fn enumerate_records(cmd_args: &CommandArgs, dns_resolvers: &[SocketAd
         qt => qt,
     };
 
-    let resolver = dns_resolvers[0];
     let domain = &cmd_args.target;
     let mut seen_cnames = HashSet::new();
     let mut query_timer = QueryTimer::new(!cmd_args.no_query_stats);
     let resolver_pool = AsyncResolver::new(Some(1)).await?;
 
-    check_dnssec(&resolver_pool, resolver, domain, cmd_args).await?;
+    check_dnssec(&resolver_pool, resolver, domain, cmd_args).await;
 
     for query_type in query_types {
         query_timer.start();
@@ -74,16 +79,28 @@ pub async fn enumerate_records(cmd_args: &CommandArgs, dns_resolvers: &[SocketAd
                     &mut data_output,
                     cmd_args,
                 )
-                .await?;
+                .await;
             }
-            Err(err) if !matches!(err, DnsError::NoRecordsFound | DnsError::NonExistentDomain) => {
-                eprintln!("{query_type} {err}");
+            Err(err)
+                if !matches!(err, DnsError::NoRecordsFound | DnsError::NonExistentDomain)
+                    && !cmd_args.quiet
+                    && !cmd_args.no_print_errors =>
+            {
+                let err_text = err.to_string();
+                log_error!(format!(
+                    "{query_type} {}",
+                    logger::sanitize_terminal(&err_text)
+                ));
             }
-            _ => {}
+            Err(_) => {}
         }
     }
 
-    if let Some(average_query_time) = query_timer.average() {
+    resolver_pool.shutdown();
+
+    if !cmd_args.quiet
+        && let Some(average_query_time) = query_timer.average()
+    {
         log_info!(
             format!(
                 "Average query time: {} ms",
@@ -94,7 +111,7 @@ pub async fn enumerate_records(cmd_args: &CommandArgs, dns_resolvers: &[SocketAd
     }
 
     if let (Some(output_file), Some(data_output)) = (&cmd_args.json, data_output) {
-        data_output.write_to_file(output_file)?;
+        data_output.write_to_file_async(output_file).await?;
     }
 
     Ok(())
@@ -105,7 +122,7 @@ async fn check_dnssec(
     resolver: SocketAddr,
     domain: &str,
     cmd_args: &CommandArgs,
-) -> Result<()> {
+) {
     let response = resolver_pool
         .resolve(
             resolver,
@@ -119,14 +136,22 @@ async fn check_dnssec(
     let dnssec_status = match response {
         Ok(response) if response.answers.is_empty() => "is not enabled",
         Ok(_) => "is enabled",
-        Err(DnsError::NoRecordsFound) => "is not enabled",
-        Err(err) => return Err(err.into()),
+        Err(DnsError::NoRecordsFound | DnsError::NonExistentDomain) => "is not enabled",
+        Err(err) => {
+            if !cmd_args.quiet && !cmd_args.no_print_errors {
+                let err_text = err.to_string();
+                log_error!(format!(
+                    "DNSKEY lookup failed: {}",
+                    logger::sanitize_terminal(&err_text)
+                ));
+            }
+            "status unknown"
+        }
     };
 
     if !cmd_args.quiet {
         println!("{}", format_response("DNSSEC", dnssec_status));
     }
-    Ok(())
 }
 
 async fn process_response(
@@ -136,7 +161,7 @@ async fn process_response(
     resolver: SocketAddr,
     data_output: &mut Option<RecceOutput>,
     cmd_args: &CommandArgs,
-) -> Result<()> {
+) {
     for record in response {
         process_and_format_record(
             resolver_pool,
@@ -146,9 +171,8 @@ async fn process_response(
             data_output,
             cmd_args,
         )
-        .await?;
+        .await;
     }
-    Ok(())
 }
 
 async fn process_and_format_record(
@@ -158,69 +182,75 @@ async fn process_and_format_record(
     resolver: SocketAddr,
     data_output: &mut Option<RecceOutput>,
     cmd_args: &CommandArgs,
-) -> Result<()> {
+) {
     if let RData::CNAME(cname) = &record.data
         && !seen_cnames.insert(cname.clone())
     {
-        return Ok(()); // Skip if CNAME is already seen
+        return; // Skip if CNAME is already seen
     }
 
-    // Add to JSON output
     if let Some(output) = data_output {
         output.add_result(record.name.clone(), vec![record.clone()]);
     }
 
-    let query_type_formatted = record.data.to_qtype().to_string().bold().bright_cyan();
+    if cmd_args.quiet {
+        return;
+    }
 
-    let response_data_string_result = match &record.data {
-        RData::A(a_record) => Ok(format_response(
-            &query_type_formatted,
-            &a_record.to_string(),
-        )),
-        RData::AAAA(aaaa_record) => Ok(format_response(
-            &query_type_formatted,
+    let query_type_formatted = record.data.to_qtype().to_string().bold().bright_cyan();
+    let Some(response_data_string) = format_record_data(
+        resolver_pool,
+        &record.data,
+        &query_type_formatted,
+        resolver,
+        cmd_args,
+    )
+    .await
+    else {
+        return;
+    };
+
+    println!("{response_data_string}");
+}
+
+async fn format_record_data(
+    resolver_pool: &AsyncResolver,
+    data: &RData,
+    query_type_formatted: &str,
+    resolver: SocketAddr,
+    cmd_args: &CommandArgs,
+) -> Option<String> {
+    match data {
+        RData::A(a_record) => Some(format_response(query_type_formatted, &a_record.to_string())),
+        RData::AAAA(aaaa_record) => Some(format_response(
+            query_type_formatted,
             &aaaa_record.to_string(),
         )),
-        RData::TXT(txt_data) => Ok(format_response(&query_type_formatted, txt_data)),
-        RData::CNAME(cname) => Ok(format_response(&query_type_formatted, cname)),
+        RData::TXT(txt_data) => Some(format_response(
+            query_type_formatted,
+            &logger::sanitize_terminal(txt_data),
+        )),
+        RData::CNAME(cname) => Some(format_response(
+            query_type_formatted,
+            &logger::sanitize_terminal(cname),
+        )),
+        RData::PTR(ptr) => Some(format_response(
+            query_type_formatted,
+            &logger::sanitize_terminal(ptr),
+        )),
         RData::NS(ns_domain) => {
-            let mut result = format_response(&query_type_formatted, ns_domain);
-            for query_type in [QueryType::A, QueryType::AAAA] {
-                match resolver_pool
-                    .resolve(
-                        resolver,
-                        ns_domain,
-                        &query_type,
-                        &cmd_args.transport_protocol,
-                        !&cmd_args.no_recursion,
-                    )
-                    .await
-                {
-                    Ok(ip_records) => {
-                        for ip_record in ip_records.answers {
-                            result.push(' ');
-                            match ip_record.data {
-                                RData::A(a_rec) => {
-                                    result.push_str(&format_response("A", &a_rec.to_string()));
-                                }
-                                RData::AAAA(aaaa_rec) => {
-                                    result
-                                        .push_str(&format_response("AAAA", &aaaa_rec.to_string()));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(DnsError::NoRecordsFound) => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Ok(result)
+            let clean_ns = logger::sanitize_terminal(ns_domain);
+            let mut result = format_response(query_type_formatted, &clean_ns);
+            append_ns_ips(resolver_pool, ns_domain, resolver, cmd_args, &mut result).await;
+            Some(result)
         }
         RData::MX {
             preference,
             exchange,
-        } => Ok(format!("[{query_type_formatted} {preference} {exchange}]")),
+        } => Some(format!(
+            "[{query_type_formatted} {preference} {}]",
+            logger::sanitize_terminal(exchange)
+        )),
         RData::SOA {
             mname,
             rname,
@@ -229,33 +259,183 @@ async fn process_and_format_record(
             retry,
             expire,
             minimum,
-        } => Ok(format!(
-            "[{query_type_formatted} {mname} {rname} {serial} {refresh} {retry} {expire} {minimum}]"
+        } => Some(format!(
+            "[{query_type_formatted} {} {} {serial} {refresh} {retry} {expire} {minimum}]",
+            logger::sanitize_terminal(mname),
+            logger::sanitize_terminal(rname)
         )),
         RData::SRV {
             priority,
             weight,
             port,
             target,
-        } => Ok(format!(
-            "[{query_type_formatted} {priority} {weight} {port} {target}]"
+        } => Some(format!(
+            "[{query_type_formatted} {priority} {weight} {port} {}]",
+            logger::sanitize_terminal(target)
         )),
-        RData::DNSKEY { .. } => Ok(format!("[{} Enabled]", "DNSSEC".bold().bright_cyan())),
-        RData::Unknown { qtype, data_len } => Err(anyhow::Error::msg(format!(
-            "Unsupported data type: {qtype} with length {data_len} bytes"
-        ))),
-        RData::PTR { .. } => Err(anyhow::Error::msg("PTR query type is unsupported")),
-    };
-
-    let response_data_string = response_data_string_result?;
-
-    if !cmd_args.quiet {
-        println!("{response_data_string}");
+        RData::DNSKEY { .. } => Some(format!("[{} Enabled]", "DNSSEC".bold().bright_cyan())),
+        RData::Unknown { .. } => None,
     }
+}
 
-    Ok(())
+async fn append_ns_ips(
+    resolver_pool: &AsyncResolver,
+    ns_domain: &str,
+    resolver: SocketAddr,
+    cmd_args: &CommandArgs,
+    result: &mut String,
+) {
+    for query_type in [QueryType::A, QueryType::AAAA] {
+        match resolver_pool
+            .resolve(
+                resolver,
+                ns_domain,
+                &query_type,
+                &cmd_args.transport_protocol,
+                !&cmd_args.no_recursion,
+            )
+            .await
+        {
+            Ok(ip_records) => {
+                for ip_record in ip_records.answers {
+                    result.push(' ');
+                    match ip_record.data {
+                        RData::A(a_rec) => {
+                            result.push_str(&format_response("A", &a_rec.to_string()));
+                        }
+                        RData::AAAA(aaaa_rec) => {
+                            result.push_str(&format_response("AAAA", &aaaa_rec.to_string()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(DnsError::NoRecordsFound | DnsError::NonExistentDomain) => {}
+            Err(err) => {
+                if cmd_args.verbose && !cmd_args.no_print_errors {
+                    let err_text = err.to_string();
+                    log_error!(format!(
+                        "NS {ns_domain} {query_type} lookup failed: {}",
+                        logger::sanitize_terminal(&err_text)
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn format_response(query_type: &str, content: &str) -> String {
     format!("[{} {}]", query_type.bold().bright_cyan(), content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::protocol::{DnsPacket, DnsQuestion, ResultCode};
+    use crate::io::packet_buffer::PacketBuffer;
+    use clap::Parser;
+    use std::net::Ipv4Addr;
+    use tokio::net::UdpSocket;
+
+    #[tokio::test]
+    async fn test_enumerate_records_rejects_empty_resolvers() {
+        let cmd_args = CommandArgs::parse_from([
+            "reccedns",
+            "-m",
+            "b",
+            "-t",
+            "example.com",
+            "-d",
+            "1.1.1.1",
+            "--quiet",
+            "--json",
+            "unused.json",
+        ]);
+        let res = enumerate_records(&cmd_args, &[]).await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_enumerate_records_survives_dnskey_and_lame_ns_failures() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = socket.recv_from(&mut buf).await {
+                let Ok(mut req_pb) = PacketBuffer::from_slice(&buf[..len]) else {
+                    continue;
+                };
+                let Ok(req) = DnsPacket::from_buffer(&mut req_pb) else {
+                    continue;
+                };
+                let Some(q) = req.questions.first() else {
+                    continue;
+                };
+
+                let mut resp = DnsPacket::new();
+                resp.header.id = req.header.id;
+                resp.header.response = true;
+                resp.questions
+                    .push(DnsQuestion::new(q.name.clone(), q.qtype));
+                match (q.name.as_str(), q.qtype) {
+                    ("example.com", QueryType::DNSKEY) | ("lame.ns.test", _) => {
+                        resp.header.rescode = ResultCode::SERVFAIL;
+                    }
+                    ("example.com", QueryType::NS) => {
+                        resp.header.rescode = ResultCode::NOERROR;
+                        resp.answers.push(ResourceRecord {
+                            name: "example.com".to_string(),
+                            class: 1,
+                            ttl: 300,
+                            data: RData::NS("lame.ns.test".to_string()),
+                        });
+                    }
+                    ("example.com", QueryType::A) => {
+                        resp.header.rescode = ResultCode::NOERROR;
+                        resp.answers.push(ResourceRecord {
+                            name: "example.com".to_string(),
+                            class: 1,
+                            ttl: 300,
+                            data: RData::A(Ipv4Addr::new(93, 184, 216, 34)),
+                        });
+                    }
+                    _ => {
+                        resp.header.rescode = ResultCode::NOERROR;
+                    }
+                }
+                let mut pb = PacketBuffer::new();
+                if resp.write(&mut pb).is_ok() {
+                    let _ = socket.send_to(pb.get_buffer_to_pos(), src).await;
+                }
+            }
+        });
+
+        let json_path =
+            std::env::temp_dir().join(format!("reccedns_basic_{}.json", rand::random::<u32>()));
+        let json_str = json_path.to_str().unwrap().to_string();
+        let cmd_args = CommandArgs::parse_from([
+            "reccedns",
+            "-m",
+            "b",
+            "-t",
+            "example.com",
+            "-d",
+            &addr.to_string(),
+            "-q",
+            "NS,A",
+            "--quiet",
+            "--json",
+            &json_str,
+        ]);
+
+        let res = enumerate_records(&cmd_args, &[addr]).await;
+        server_task.abort();
+        assert!(res.is_ok(), "enumerate_records failed: {res:?}");
+
+        let contents = std::fs::read_to_string(&json_path).unwrap();
+        let _ = std::fs::remove_file(&json_path);
+        assert!(contents.contains("lame.ns.test"));
+        assert!(contents.contains("93.184.216.34"));
+    }
 }

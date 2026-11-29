@@ -62,13 +62,6 @@ impl RecceOutput {
         self.results.push(RecceResult { domain, records });
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into async mode writers in Wave 4 and Wave 5"
-        )
-    )]
     pub async fn write_to_file_async(self, output_file: &str) -> Result<()> {
         let path = output_file.to_owned();
         tokio::task::spawn_blocking(move || self.write_to_file(&path))

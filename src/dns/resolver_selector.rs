@@ -303,10 +303,6 @@ impl ResolverPool {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into mode pools in Wave 4b and Wave 5")
-    )]
     #[must_use]
     pub fn for_transport(
         resolvers: Vec<SocketAddr>,
