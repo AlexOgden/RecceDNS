@@ -24,34 +24,34 @@ I originally started working on this project to learn Rust, improve on network p
 ### Features
 
 - Enumerate the following DNS records:
-	- `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `SRV`, `PTR`
+	- `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `SRV`, `PTR` (plus `DNSKEY` for DNSSEC validation)
 - Check if domain is using DNSSEC.
 - Check for wildcard domains.
 - Check resolver(s) for NXDOMAIN hijacking.
 - Support for multiple resolvers.
 	- Latency-aware weighted selection (EWMA latency & success rate) or random/sequential selection.
-	- Per-resolver in-flight concurrency caps (up to 32 parallel queries per resolver) with lock-free GCRA pacing to prevent rate limiting.
+	- Per-resolver in-flight concurrency caps (up to 32 parallel queries on UDP, 4 pooled TCP connections per resolver on TCP) with lock-free GCRA pacing to prevent rate limiting.
 	- Progressive exponential backoff cooldown (doubling up to 60s) for failing or unresponsive resolvers.
-- Support for both `UDP` and `TCP`.
+- Support for both `UDP` and `TCP` (with pooled TCP connections and automatic stale-EOF reconnect).
 - Bruteforce subdomains with a wordlist.
 	- Show the resource record data for each subdomain or simply just show the domain.
-	- Fast in-query failover retry against alternate resolvers upon packet drop/timeout, plus optional end-of-run retry pass.
+	- Fast in-query failover retry against alternate resolvers upon packet drop/timeout, plus optional end-of-run retry pass (retried discoveries are included in `--json` output).
 	- Adaptive query timeout (RTO) calculated dynamically from EWMA resolver latency (250ms–1500ms).
 	- Use an optional delay between queries (Fixed, Random Range, and Adaptive).
 	- **Mutation Engine:** Automatically generate and test subdomain variations (e.g., `api-dev`, `test-api`) using built-in or custom rules and wordlists.
 - SRV enumeration, use a wordlist with the query argument set to SRV to find common SRV records.
-- Reverse IP PTR for a single IP address, CIDR notation, range, or list.
-- Search for subdomains based Certificate Transparency using crt.sh.
-- Expand TLD enumeration for a given domain on the full IANA TLD list.
+- Reverse IP PTR for a single IP address, CIDR notation, range, or list (concurrent lookups with optional `--json` and `--quiet` support).
+- Search for subdomains based on Certificate Transparency using `crt.sh` over HTTPS (`-d` optional).
+- Expand TLD enumeration for a given domain on the full IANA TLD list over HTTPS.
 - Coloured output with progress reporting on bruteforce subdomain enumeration.
 - Output results to a JSON file.
 - High Performance Features:
-	- Multi-Threaded bruteforce enumeration with zero-allocation query execution path.
+	- Bounded concurrency dispatch and streamed wordlists for low-memory subdomain enumeration.
 	- Latency-weighted multi-resolver pooling with automatic failover.
 	- Dynamic per-resolver concurrency limits and rate pacing to mitigate throttling.
-	- Adaptive query timeout (RTO) and adaptive pacing delay.
+	- Adaptive query timeout (RTO) and windowed adaptive pacing delay.
 	- Progressive exponential backoff cooldown for failing resolvers.
-	- Asynchronous UDP socket pooling - thousands of queries without locking up file resources.
+	- Asynchronous UDP socket pooling and pooled TCP connections — high query throughput without exhausting file descriptors.
 	- Graceful interrupt handling - press <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop enumeration and still get results.
 
 ## Getting Started
@@ -83,7 +83,7 @@ To clone the repository and build the software, follow these steps:
 
 4. **Run the tests** (optional):
 	```sh
-	cargo test
+	cargo nextest run
 	```
 
 After building, you can find the executable in the `target/release` directory.
@@ -111,7 +111,7 @@ Official Docker images are available:
 
 ```sh
 docker pull ghcr.io/alexogden/reccedns:latest
-docker run --rm -it ghcr.io/alexogden/reccedns:latest -m c -d 1.1.1.1 -t github.com
+docker run --rm -it ghcr.io/alexogden/reccedns:latest -m c -t github.com
 
 ```
 
@@ -137,11 +137,11 @@ See the [releases](https://github.com/AlexOgden/RecceDNS/releases) page for the 
 |----------|---------------------|-------------|
 | `-m, --mode <MODE>` | `RECCEDNS_MODE` | **Operation mode**. Possible values:<br>• `b`: Basic Enumeration<br>• `s`: Subdomain Enumeration<br>• `r`: Reverse PTR IP<br>• `c`: Certificate Search<br>• `t`: TLD Expansion |
 | `-t, --target <TARGET>` | `RECCEDNS_TARGET` | **Target base domain or IP** (single, CIDR, or range).<br>Examples: `google.com`, `192.168.2.3`, `192.168.2.0/24`, `192.168.2.1-192.168.2.230`, `192.168.0.1,192.168.0.4` |
-| `-d, --dns-resolvers <DNS_RESOLVERS>` | `RECCEDNS_DNS_RESOLVERS` | **DNS resolver(s)** (IPv4, comma-separated, or file path).<br>Default: `1.1.1.1`.<br>You can provide a comma-separated list of IPv4 addresses, or a path to a file containing resolvers (one per line and/or CSV). Multiple resolvers can be selected randomly or sequentially (see `-r`).<br>**Custom port:** Append `:<port>` to specify a non-standard port (e.g., `1.1.1.1:5353`). Default port is `53`. |
+| `-d, --dns-resolvers <DNS_RESOLVERS>` | `RECCEDNS_DNS_RESOLVERS` | **DNS resolver(s)** (IPv4, comma-separated, or file path).<br>Required for modes `b`, `s`, `r`, and `t`; optional for Certificate Search (`c`).<br>Provide a comma-separated list of IPv4 addresses, or a path to a file containing resolvers (one per line and/or CSV). Multiple resolvers can be selected randomly or sequentially (see `-r`).<br>**Custom port:** Append `:<port>` to specify a non-standard port (e.g., `1.1.1.1:5353`). Default port is `53`. |
 | `-p, --protocol <TRANSPORT_PROTOCOL>` | `RECCEDNS_PROTOCOL` | *(Optional)* **Transport protocol** for DNS queries.<br>Values: `UDP` (default), `TCP` |
-| `-w, --wordlist <WORDLIST>` | `RECCEDNS_WORDLIST` | **Path to subdomain wordlist**. Required for enumeration mode. |
+| `-w, --wordlist <WORDLIST>` | `RECCEDNS_WORDLIST` | **Path to wordlist**. Required for subdomain enumeration (`s`); optional custom TLD list for TLD expansion (`t`). |
 | `-v, --verbose` | `RECCEDNS_VERBOSE` | Print extra information. Default: `false` |
-| `-q, --query-types <QUERY_TYPE>` | `RECCEDNS_QUERY_TYPES` | **Resource-record(s) to query**.<br>Values: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `SRV`, `ANY` (default).<br>Comma-separated list. Not all types available in every mode. |
+| `-q, --query-types <QUERY_TYPE>` | `RECCEDNS_QUERY_TYPES` | **Resource-record(s) to query**.<br>Values: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `SRV`, `ANY` (default; expands to `A,AAAA` in subdomain and TLD modes).<br>Comma-separated list. Not all types available in every mode. |
 | `--no-welcome` | `RECCEDNS_NO_WELCOME` | Don't show the welcome ASCII art. |
 | `--no-dns-check` | `RECCEDNS_NO_DNS_CHECK` | Don't check if DNS servers are working before starting. |
 | `--no-recursion` | `RECCEDNS_NO_RECURSION` | Set recursion-desired to false in DNS queries. |
@@ -153,7 +153,7 @@ See the [releases](https://github.com/AlexOgden/RecceDNS/releases) page for the 
 | `-D, --delay <MS\|RANGE\|ADAPTIVE>` | `RECCEDNS_DELAY` | **Delay between queries** (subdomain enumeration).<br>• Fixed: <code>1000</code> (ms)<br>• Range: <code>100-200</code> (random ms)<br>• Adaptive: <code>A</code> or <code>A:10-750</code> (dynamic, <code>A</code> alone uses <code>10-500</code> as the default range) |
 | `-r, --use-random` | `RECCEDNS_USE_RANDOM` | When multiple resolvers are provided, use random selection instead of sequential (both modes prioritize lower latency and responsive resolvers). |
 | `--json <path>` | `RECCEDNS_JSON_OUTPUT` | Output results to a JSON file. `.json` will be appended if not provided. |
-| `-Q, --quiet` | `RECCEDNS_QUIET` | Don't print any results to the terminal. Useful for large targets when outputting to JSON. |
+| `-Q, --quiet` | `RECCEDNS_QUIET` | Don't print results to the terminal (requires `--json`). Useful for large targets when outputting to JSON. |
 | `-T, --threads <N>` | `RECCEDNS_THREADS` | Number of threads for subdomain enumeration.<br>Defaults to (logical cores - 1). |
 
 ## Example Usage
@@ -240,6 +240,8 @@ reccedns -m s -d 8.8.8.8 -w .\combined_names -t github.com -T 4 --no-print-error
 <details>
 <summary>🔄 Reverse PTR IP Search</summary>
 
+Supports concurrent reverse PTR lookups with `--json` and `-Q, --quiet` output. IPv4 CIDR/ranges are capped at `16,777,216` addresses (`/8`), and IPv6 CIDR/ranges at `65,536` addresses (`/112`).
+
 **Single IP Address**
 ```sh
 reccedns -m r -d 1.1.1.1 -t 192.168.0.1
@@ -264,6 +266,8 @@ reccedns -m r -d 1.1.1.1 -t 192.168.0.1,192.168.0.3,192.168.1.54
 
 <details>
 <summary>🔐 Certificate Search</summary>
+
+Queries Certificate Transparency (`crt.sh`) over HTTPS, extracting matching subdomains from both common name (`common_name`) and SAN (`name_value`) entries. Does not require `-d`.
 
 ```sh
 reccedns -m c -t github.com

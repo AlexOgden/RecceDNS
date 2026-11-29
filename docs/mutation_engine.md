@@ -13,7 +13,7 @@ The mutator uses two components:
 1. **Mutation Rules:** Define the syntax for how mutations should be constructed (e.g. `[sub]-[word]`).
 2. **Mutation Words:** Define the wordlist to inject into the rules (e.g. `dev`, `staging`, `prod`).
 
-Whenever a subdomain resolves successfully, it is passed into the mutator. The mutator applies all rules and words, spawning new DNS queries instantly. These spawned queries run concurrently with the rest of your wordlist to maximize speed.
+Whenever subdomains resolve successfully in a pass, they are passed into the mutator to produce candidate permutations (up to 3 recursive mutation rounds per run, deduplicated and capped at 253 bytes total FQDN length / 63 bytes per label). Generated candidates are queued and queried after the initial wordlist pass.
 
 ## Usage
 
@@ -56,6 +56,16 @@ v1
 v2
 test
 ```
+
+Built-in rules:
+```text
+[sub]-[word]
+[word]-[sub]
+[sub][word]
+[word][sub]
+```
+
+Built-in words: `dev`, `staging`, `prod`, `test`, `api`, `v1`, `v2`.
 
 Run with custom rules:
 ```sh
