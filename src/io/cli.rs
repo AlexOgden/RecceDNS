@@ -44,7 +44,7 @@ pub struct CommandArgs {
 
     /// IPv4 Address of the DNS resolver(s) to use (comma-separated), or path to a file containing a list of resolvers
     #[arg(short, long, value_parser = validate_dns_resolvers, required = false, env = "RECCEDNS_DNS_RESOLVERS")]
-    pub dns_resolvers: String,
+    pub dns_resolvers: Option<String>,
 
     /// Transport protocol to use for DNS queries
     #[arg(short = 'p', long = "protocol", value_enum, default_value_t = TransportProtocol::UDP, required = false, ignore_case = true, env = "RECCEDNS_PROTOCOL")]
@@ -145,6 +145,10 @@ pub struct CommandArgs {
 
 impl CommandArgs {
     pub fn validate(&self) -> Result<(), String> {
+        if self.operation_mode != OperationMode::CertSearch && self.dns_resolvers.is_none() {
+            return Err("The argument '--dns-resolvers <DNS_RESOLVERS>' is required for this operation mode".to_string());
+        }
+
         if self.operation_mode == OperationMode::SubdomainEnumeration && self.wordlist.is_none() {
             return Err("The argument '--wordlist <WORDLIST>' is required when the operation mode is 'subdomain'".to_string());
         }
@@ -252,5 +256,53 @@ pub fn update_progress_bar_batch(
     pb.set_prefix(format!("[{current}/{total}] {failed_str}"));
     if inc_count > 0 {
         pb.inc(inc_count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cert_search_allows_omitting_dns_resolvers() {
+        let args =
+            CommandArgs::try_parse_from(["reccedns", "-m", "c", "-t", "example.com"]).unwrap();
+        assert!(args.dns_resolvers.is_none());
+        assert!(args.validate().is_ok());
+    }
+
+    #[test]
+    fn test_dns_modes_require_dns_resolvers() {
+        for mode in ["b", "s", "r", "t"] {
+            let mut raw_flags = vec!["reccedns", "-m", mode, "-t", "example.com"];
+            if mode == "s" {
+                raw_flags.extend(["-w", "wordlist.txt"]);
+            }
+            let args = CommandArgs::try_parse_from(raw_flags).unwrap();
+            assert!(
+                args.validate().is_err(),
+                "Mode '{mode}' should require -d/--dns-resolvers"
+            );
+        }
+    }
+
+    #[test]
+    fn test_quiet_requires_json_and_subdomain_requires_wordlist() {
+        let no_wordlist = CommandArgs::try_parse_from([
+            "reccedns",
+            "-m",
+            "s",
+            "-t",
+            "example.com",
+            "-d",
+            "1.1.1.1",
+        ])
+        .unwrap();
+        assert!(no_wordlist.validate().is_err());
+
+        let quiet_without_json =
+            CommandArgs::try_parse_from(["reccedns", "-m", "c", "-t", "example.com", "--quiet"])
+                .unwrap();
+        assert!(quiet_without_json.validate().is_err());
     }
 }
