@@ -52,6 +52,16 @@ pub enum ResultCode {
     NXDOMAIN = 3,
     NOTIMP = 4,
     REFUSED = 5,
+    YXDOMAIN = 6,
+    YXRRSET = 7,
+    NXRRSET = 8,
+    NOTAUTH = 9,
+    NOTZONE = 10,
+    BADVERS = 11,
+    RCODE12 = 12,
+    RCODE13 = 13,
+    RCODE14 = 14,
+    RCODE15 = 15,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Hash)]
@@ -201,18 +211,38 @@ impl ResourceRecord {
         buffer.read_qname(&mut name)?;
 
         let qtype_num = buffer.read_u16()?;
-        let qtype = QueryType::try_from(qtype_num)?;
         let class = buffer.read_u16()?;
         let ttl = buffer.read_u32()?;
         let data_len = buffer.read_u16()? as usize;
 
+        let rdata_start = buffer.pos();
+        let rdata_end = rdata_start
+            .checked_add(data_len)
+            .ok_or_else(|| anyhow::anyhow!("RDATA length overflow"))?;
+        anyhow::ensure!(rdata_end <= buffer.len(), "RDATA exceeds packet bounds");
+
+        let Ok(qtype) = QueryType::try_from(qtype_num) else {
+            buffer.step(data_len)?;
+            return Ok(Self {
+                name,
+                class,
+                ttl,
+                data: RData::Unknown {
+                    qtype: qtype_num,
+                    data_len,
+                },
+            });
+        };
+
         let data = match qtype {
             QueryType::A => {
+                anyhow::ensure!(data_len == 4, "Invalid A RDATA length: {data_len}");
                 let ip_raw = buffer.read_u32()?;
                 let ip = Ipv4Addr::from(ip_raw);
                 RData::A(ip)
             }
             QueryType::AAAA => {
+                anyhow::ensure!(data_len == 16, "Invalid AAAA RDATA length: {data_len}");
                 let mut segments = [0u16; 8];
                 for segment in &mut segments {
                     *segment = buffer.read_u16()?;
@@ -240,13 +270,16 @@ impl ResourceRecord {
                 }
             }
             QueryType::TXT => {
-                let txt_len = buffer.read_u8()? as usize;
-                let mut txt_data = String::new();
-
-                for _ in 0..txt_len {
-                    txt_data.push(buffer.read_u8()? as char);
+                let mut raw = Vec::with_capacity(data_len);
+                while buffer.pos() < rdata_end {
+                    let txt_len = usize::from(buffer.read_u8()?);
+                    anyhow::ensure!(
+                        buffer.pos() + txt_len <= rdata_end,
+                        "TXT string exceeds RDATA bounds"
+                    );
+                    raw.extend_from_slice(buffer.read_slice(txt_len)?);
                 }
-                RData::TXT(txt_data)
+                RData::TXT(String::from_utf8_lossy(&raw).into_owned())
             }
             QueryType::SOA => {
                 let mut mname = String::new();
@@ -282,10 +315,12 @@ impl ResourceRecord {
                 }
             }
             QueryType::DNSKEY => {
+                let key_len = data_len
+                    .checked_sub(4)
+                    .ok_or_else(|| anyhow::anyhow!("DNSKEY RDATA too short: {data_len}"))?;
                 let flags = buffer.read_u16()?;
                 let protocol = buffer.read_u8()?;
                 let algorithm = buffer.read_u8()?;
-                let key_len = data_len - 4;
                 let public_key = buffer.read_bytes(key_len)?;
                 RData::DNSKEY {
                     flags,
@@ -301,9 +336,14 @@ impl ResourceRecord {
             }
             QueryType::ANY => {
                 buffer.step(data_len)?;
-                RData::Unknown { qtype, data_len }
+                RData::Unknown {
+                    qtype: qtype_num,
+                    data_len,
+                }
             }
         };
+
+        anyhow::ensure!(buffer.pos() == rdata_end, "RDATA length mismatch");
 
         Ok(Self {
             name,
@@ -316,7 +356,7 @@ impl ResourceRecord {
     #[cfg(test)]
     pub fn write(&self, buffer: &mut PacketBuffer) -> Result<()> {
         buffer.write_qname(&self.name)?;
-        buffer.write_u16(self.data.to_qtype() as u16)?;
+        buffer.write_u16(self.data.qtype_num())?;
         buffer.write_u16(self.class)?;
         buffer.write_u32(self.ttl)?;
 
@@ -345,9 +385,15 @@ impl ResourceRecord {
                 buffer.write_qname(exchange)?;
             }
             RData::TXT(txt) => {
-                buffer.write_u8(u8::try_from(txt.len())?)?;
-                for byte in txt.as_bytes() {
-                    buffer.write_u8(*byte)?;
+                if txt.is_empty() {
+                    buffer.write_u8(0)?;
+                } else {
+                    for chunk in txt.as_bytes().chunks(255) {
+                        buffer.write_u8(u8::try_from(chunk.len())?)?;
+                        for &byte in chunk {
+                            buffer.write_u8(byte)?;
+                        }
+                    }
                 }
             }
             RData::SOA {
@@ -444,13 +490,32 @@ pub enum RData {
         public_key: Vec<u8>,
     },
     Unknown {
-        qtype: QueryType,
+        qtype: u16,
         data_len: usize,
     },
 }
 
 impl RData {
-    pub const fn to_qtype(&self) -> QueryType {
+    #[cfg(test)]
+    #[must_use]
+    pub const fn qtype_num(&self) -> u16 {
+        match self {
+            Self::A(_) => QueryType::A as u16,
+            Self::AAAA(_) => QueryType::AAAA as u16,
+            Self::NS(_) => QueryType::NS as u16,
+            Self::CNAME(_) => QueryType::CNAME as u16,
+            Self::MX { .. } => QueryType::MX as u16,
+            Self::TXT(_) => QueryType::TXT as u16,
+            Self::SOA { .. } => QueryType::SOA as u16,
+            Self::SRV { .. } => QueryType::SRV as u16,
+            Self::DNSKEY { .. } => QueryType::DNSKEY as u16,
+            Self::PTR(_) => QueryType::PTR as u16,
+            Self::Unknown { qtype, .. } => *qtype,
+        }
+    }
+
+    #[must_use]
+    pub fn to_qtype(&self) -> QueryType {
         match self {
             Self::A(_) => QueryType::A,
             Self::AAAA(_) => QueryType::AAAA,
@@ -462,7 +527,7 @@ impl RData {
             Self::SRV { .. } => QueryType::SRV,
             Self::DNSKEY { .. } => QueryType::DNSKEY,
             Self::PTR(_) => QueryType::PTR,
-            Self::Unknown { qtype, .. } => *qtype,
+            Self::Unknown { qtype, .. } => QueryType::try_from(*qtype).unwrap_or(QueryType::ANY),
         }
     }
 }
@@ -515,7 +580,7 @@ impl DnsPacket {
         }
         for _ in 0..result.header.authoritative_entries {
             let rec = ResourceRecord::read(buffer).map_err(|_| {
-                DnsError::ProtocolData("Failed to read DNS authoritive entry".to_owned())
+                DnsError::ProtocolData("Failed to read DNS authoritative entry".to_owned())
             })?;
             result.authorities.push(rec);
         }
@@ -909,7 +974,7 @@ mod tests {
             class: 1,
             ttl: 3600,
             data: RData::Unknown {
-                qtype: QueryType::ANY,
+                qtype: 255,
                 data_len: 5,
             },
         };
@@ -919,5 +984,101 @@ mod tests {
         let read_record = ResourceRecord::read(&mut buffer).unwrap();
 
         assert_eq!(record, read_record);
+    }
+
+    #[test]
+    fn test_dnskey_short_data_len_rejected() {
+        let mut buffer = PacketBuffer::new();
+        buffer.write_qname("example.com").unwrap();
+        buffer.write_u16(QueryType::DNSKEY as u16).unwrap();
+        buffer.write_u16(1).unwrap();
+        buffer.write_u32(300).unwrap();
+        buffer.write_u16(2).unwrap();
+        buffer.write_u16(0).unwrap();
+        buffer.set_pos(0).unwrap();
+
+        assert!(ResourceRecord::read(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn test_txt_multi_chunk_followed_by_a_record() {
+        let long_txt = "a".repeat(300);
+        let mut buffer = PacketBuffer::with_capacity(1024).unwrap();
+        let mut packet = DnsPacket::new();
+        packet.header.id = 42;
+        packet.answers.push(ResourceRecord {
+            name: "txt.example.com".to_string(),
+            class: 1,
+            ttl: 300,
+            data: RData::TXT(long_txt.clone()),
+        });
+        packet.answers.push(ResourceRecord {
+            name: "a.example.com".to_string(),
+            class: 1,
+            ttl: 300,
+            data: RData::A(Ipv4Addr::new(1, 2, 3, 4)),
+        });
+
+        packet.write(&mut buffer).unwrap();
+        let raw = buffer.get_buffer_to_pos().to_vec();
+        let mut read_buf = PacketBuffer::from_slice(&raw).unwrap();
+        let parsed = DnsPacket::from_buffer(&mut read_buf).unwrap();
+
+        assert_eq!(parsed.answers.len(), 2);
+        assert_eq!(parsed.answers[0].data, RData::TXT(long_txt));
+        assert_eq!(parsed.answers[1].data, RData::A(Ipv4Addr::new(1, 2, 3, 4)));
+    }
+
+    #[test]
+    fn test_packet_with_opt_additional_record_and_large_tcp() {
+        let mut buffer = PacketBuffer::with_capacity(2048).unwrap();
+        let mut packet = DnsPacket::new();
+        packet.header.id = 99;
+        packet.answers.push(ResourceRecord {
+            name: "example.com".to_string(),
+            class: 1,
+            ttl: 300,
+            data: RData::TXT("x".repeat(600)),
+        });
+        packet.resources.push(ResourceRecord {
+            name: String::new(),
+            class: 4096,
+            ttl: 0,
+            data: RData::Unknown {
+                qtype: 41,
+                data_len: 0,
+            },
+        });
+
+        packet.write(&mut buffer).unwrap();
+        let raw = buffer.get_buffer_to_pos().to_vec();
+        assert!(raw.len() > 512);
+        let mut read_buf = PacketBuffer::from_slice(&raw).unwrap();
+        let parsed = DnsPacket::from_buffer(&mut read_buf).unwrap();
+
+        assert_eq!(parsed.answers.len(), 1);
+        assert_eq!(
+            parsed.resources[0].data,
+            RData::Unknown {
+                qtype: 41,
+                data_len: 0
+            }
+        );
+    }
+
+    #[test]
+    fn test_malformed_a_record_length_rejected() {
+        let mut buffer = PacketBuffer::new();
+        buffer.write_qname("example.com").unwrap();
+        buffer.write_u16(QueryType::A as u16).unwrap();
+        buffer.write_u16(1).unwrap();
+        buffer.write_u32(300).unwrap();
+        buffer.write_u16(5).unwrap();
+        for _ in 0..5 {
+            buffer.write_u8(1).unwrap();
+        }
+        buffer.set_pos(0).unwrap();
+
+        assert!(ResourceRecord::read(&mut buffer).is_err());
     }
 }
