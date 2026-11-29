@@ -60,7 +60,7 @@ pub fn create_query_response_string(query_result: &HashSet<ResourceRecord>) -> S
             .or_default()
             .entry(record_type)
             .or_default()
-            .insert(record_data);
+            .insert(crate::io::logger::sanitize_terminal(&record_data).into_owned());
     }
 
     // Prepare the final formatted output
@@ -76,7 +76,8 @@ pub fn create_query_response_string(query_result: &HashSet<ResourceRecord>) -> S
                 })
                 .collect();
             formatted_records.sort();
-            format!("  {}:\n{}", domain, formatted_records.join("\n"))
+            let clean_domain = crate::io::logger::sanitize_terminal(domain);
+            format!("  {clean_domain}:\n{}", formatted_records.join("\n"))
         })
         .collect();
 
@@ -84,4 +85,26 @@ pub fn create_query_response_string(query_result: &HashSet<ResourceRecord>) -> S
     formatted_domains.sort();
 
     format!("\n{}", formatted_domains.join("\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_create_query_response_string_sanitizes_control_chars() {
+        let mut records = HashSet::new();
+        records.insert(ResourceRecord {
+            name: "test\x1b[31m.example.com".to_string(),
+            class: 1,
+            ttl: 60,
+            data: RData::TXT("v=spf1 \x1b[2J~all\x07".to_string()),
+        });
+
+        let formatted = create_query_response_string(&records);
+        assert!(!formatted.contains('\x1b'));
+        assert!(!formatted.contains('\x07'));
+        assert!(formatted.contains("test[31m.example.com"));
+        assert!(formatted.contains("v=spf1 [2J~all"));
+    }
 }

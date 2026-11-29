@@ -47,12 +47,18 @@ fn log_argument_info(cmd_args: &cli::CommandArgs) {
 }
 
 async fn initialize_dns_resolvers(cmd_args: &cli::CommandArgs) -> Result<Vec<SocketAddr>> {
-    let no_dns_check =
-        matches!(cmd_args.operation_mode, OperationMode::CertSearch) || cmd_args.no_dns_check;
+    if cmd_args.operation_mode == OperationMode::CertSearch {
+        return Ok(Vec::new());
+    }
+
+    let dns_resolvers = cmd_args
+        .dns_resolvers
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("DNS resolvers must be provided for this operation mode"))?;
 
     network::check::initialize_resolvers(
-        &cmd_args.dns_resolvers,
-        no_dns_check,
+        dns_resolvers,
+        cmd_args.no_dns_check,
         &cmd_args.transport_protocol,
     )
     .await
