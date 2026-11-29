@@ -123,7 +123,7 @@ impl ResolverEntry {
     #[inline]
     #[must_use]
     pub fn is_disabled(&self, now_ms: u64) -> bool {
-        self.disabled_until_ms.load(Ordering::Relaxed) > now_ms
+        self.disabled_until_ms.load(Ordering::Acquire) > now_ms
     }
 
     #[inline]
@@ -133,7 +133,7 @@ impl ResolverEntry {
     }
 
     pub fn disable(&self, until_ms: u64) {
-        self.disabled_until_ms.store(until_ms, Ordering::Relaxed);
+        self.disabled_until_ms.store(until_ms, Ordering::Release);
         self.current_weight.store(0, Ordering::Relaxed);
     }
 
@@ -252,7 +252,7 @@ impl Drop for ResolverPermit {
 struct ResolverPoolInner {
     entries: Box<[Arc<ResolverEntry>]>,
     addr_to_index: HashMap<SocketAddr, usize>,
-    resolvers: Vec<SocketAddr>,
+    disable_lock: std::sync::Mutex<()>,
     select_count: AtomicU64,
     use_random: bool,
     start_instant: Instant,
@@ -274,16 +274,19 @@ impl ResolverPool {
         let mut entries = Vec::with_capacity(resolvers.len());
         let mut addr_to_index = HashMap::with_capacity(resolvers.len());
 
-        for (idx, &addr) in resolvers.iter().enumerate() {
-            entries.push(Arc::new(ResolverEntry::new(addr)));
-            addr_to_index.entry(addr).or_insert(idx);
+        for addr in resolvers {
+            if let std::collections::hash_map::Entry::Vacant(vacant) = addr_to_index.entry(addr) {
+                let idx = entries.len();
+                vacant.insert(idx);
+                entries.push(Arc::new(ResolverEntry::new(addr)));
+            }
         }
 
         Self {
             inner: Arc::new(ResolverPoolInner {
                 entries: entries.into_boxed_slice(),
                 addr_to_index,
-                resolvers,
+                disable_lock: std::sync::Mutex::new(()),
                 select_count: AtomicU64::new(0),
                 use_random,
                 start_instant: Instant::now(),
@@ -319,7 +322,7 @@ impl ResolverPool {
     /// Select a resolver excluding specific addresses (useful for in-query retries).
     #[must_use]
     pub fn select_excluding(&self, excluded: &[SocketAddr]) -> Option<SocketAddr> {
-        if self.inner.resolvers.is_empty() {
+        if self.inner.entries.is_empty() {
             return None;
         }
 
@@ -460,12 +463,21 @@ impl ResolverPool {
     #[inline]
     #[must_use]
     pub fn fallback(&self) -> Option<SocketAddr> {
-        self.inner.resolvers.first().copied()
+        self.inner.entries.first().map(|e| e.addr)
     }
 
     /// Temporarily disable a resolver for the specified duration.
     /// Will not disable if it would leave no resolvers available.
     pub fn disable(&self, resolver: SocketAddr, duration: Duration) {
+        let Some(entry) = self.find_entry(resolver) else {
+            return;
+        };
+        let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let _guard = self
+            .inner
+            .disable_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now_ms = self.elapsed_millis();
         let other_available = self
             .inner
@@ -473,8 +485,7 @@ impl ResolverPool {
             .iter()
             .any(|e| e.addr != resolver && !e.is_disabled(now_ms));
 
-        if other_available && let Some(entry) = self.find_entry(resolver) {
-            let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        if other_available {
             entry.disable(now_ms.saturating_add(duration_ms));
         }
     }
@@ -577,13 +588,13 @@ impl ResolverPool {
     #[cfg(test)]
     #[must_use]
     pub fn total_count(&self) -> usize {
-        self.inner.resolvers.len()
+        self.inner.entries.len()
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.inner.resolvers.is_empty()
+        self.inner.entries.is_empty()
     }
 }
 
@@ -1079,5 +1090,58 @@ mod tests {
         pool.populate_candidates(false, &[], &mut candidates, &mut unsaturated);
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates.as_slice(), &[0, 2]);
+    }
+
+    #[test]
+    fn test_deduplicates_resolvers_preserving_order() {
+        let r1 = resolver("1.1.1.1");
+        let r2 = resolver("8.8.8.8");
+        let r3 = resolver("9.9.9.9");
+        let pool = ResolverPool::new(vec![r1, r2, r1, r3, r2], false);
+
+        assert_eq!(pool.total_count(), 3);
+        assert_eq!(pool.available_count(), 3);
+        assert_eq!(pool.select(), Some(r1));
+        assert_eq!(pool.select(), Some(r2));
+        assert_eq!(pool.select(), Some(r3));
+
+        // Disabling r1 must completely exclude r1 from selection
+        pool.disable(r1, Duration::from_secs(60));
+        for _ in 0..10 {
+            assert_ne!(pool.select(), Some(r1));
+        }
+    }
+
+    #[test]
+    fn test_concurrent_disable_never_disables_all() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let r1 = resolver("1.1.1.1");
+        let r2 = resolver("8.8.8.8");
+
+        for _ in 0..50 {
+            let pool = Arc::new(ResolverPool::new(vec![r1, r2], false));
+            let barrier = Arc::new(Barrier::new(2));
+
+            let pool_a = Arc::clone(&pool);
+            let barrier_a = Arc::clone(&barrier);
+            let t1 = thread::spawn(move || {
+                barrier_a.wait();
+                pool_a.disable(r1, Duration::from_secs(60));
+            });
+
+            let pool_b = Arc::clone(&pool);
+            let barrier_b = Arc::clone(&barrier);
+            let t2 = thread::spawn(move || {
+                barrier_b.wait();
+                pool_b.disable(r2, Duration::from_secs(60));
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_eq!(pool.available_count(), 1);
+            assert!(pool.select().is_some());
+        }
     }
 }

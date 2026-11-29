@@ -2,7 +2,7 @@ use rand::RngExt;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
 pub enum Delay {
@@ -16,76 +16,71 @@ pub struct AdaptiveDelayState {
     min_delay: u64,
     max_delay: u64,
     current_delay: AtomicU64,
-    success_count: AtomicUsize,
-    failure_count: AtomicUsize,
-    total_queries: AtomicUsize,
+    window_state: AtomicU64,
 }
 
 impl AdaptiveDelayState {
+    const WINDOW_SIZE: u32 = 20;
+
     const fn new(min_delay: u64, max_delay: u64) -> Self {
         Self {
             min_delay,
             max_delay,
             current_delay: AtomicU64::new(min_delay),
-            success_count: AtomicUsize::new(0),
-            failure_count: AtomicUsize::new(0),
-            total_queries: AtomicUsize::new(0),
+            window_state: AtomicU64::new(0),
         }
+    }
+
+    fn record_window_sample(&self, success: bool) -> Option<(u32, u32)> {
+        let mut completed_window = None;
+        let _ = self
+            .window_state
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                let total = u32::try_from(state >> 32)
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(1);
+                let successes = u32::try_from(state & 0xFFFF_FFFF)
+                    .unwrap_or(0)
+                    .saturating_add(u32::from(success));
+
+                if total >= Self::WINDOW_SIZE {
+                    completed_window = Some((successes, total));
+                    Some(0)
+                } else {
+                    completed_window = None;
+                    Some((u64::from(total) << 32) | u64::from(successes))
+                }
+            });
+        completed_window
     }
 
     /// Reports a successful query and adjusts delay downward
     pub fn report_success(&self) {
-        self.success_count.fetch_add(1, Ordering::Relaxed);
-        self.total_queries.fetch_add(1, Ordering::Relaxed);
-
-        // Only adjust every 20 queries to avoid overreacting
-        if self
-            .total_queries
-            .load(Ordering::Relaxed)
-            .is_multiple_of(20)
+        if let Some((successes, total)) = self.record_window_sample(true)
+            && u64::from(successes) * 5 > u64::from(total) * 4
         {
-            let current = self.current_delay.load(Ordering::Relaxed);
-            let success_rate = self.get_success_rate();
-
-            // Gradually decrease delay when success rate is high
-            if success_rate > 0.8 {
-                let new_delay = (current * 85) / 100; // 15% decrease
-                let new_delay = new_delay.max(self.min_delay);
-                self.current_delay.store(new_delay, Ordering::Relaxed);
-            }
+            let _ =
+                self.current_delay
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                        let reduced = (current.saturating_mul(85)) / 100;
+                        Some(reduced.max(self.min_delay))
+                    });
         }
     }
 
     /// Reports a failed query and adjusts delay upward
     pub fn report_failure(&self) {
-        self.failure_count.fetch_add(1, Ordering::Relaxed);
-        self.total_queries.fetch_add(1, Ordering::Relaxed);
-
-        // React more quickly to failures
-        let current = self.current_delay.load(Ordering::Relaxed);
-
-        // Exponential backoff on failure, ensuring we always increase by at least 1ms
-        let new_delay = if current <= 1 {
-            // For very small values, use a fixed increment
-            current + 5
-        } else {
-            (current * 115).div_ceil(100)
-        };
-
-        let new_delay = new_delay.min(self.max_delay);
-        self.current_delay.store(new_delay, Ordering::Relaxed);
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn get_success_rate(&self) -> f64 {
-        let success = self.success_count.load(Ordering::Relaxed) as f64;
-        let total = self.total_queries.load(Ordering::Relaxed) as f64;
-
-        if total == 0.0 {
-            return 1.0;
-        }
-
-        success / total
+        let _ = self.record_window_sample(false);
+        let _ = self
+            .current_delay
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                let increased = if current <= 1 {
+                    current.saturating_add(5)
+                } else {
+                    current.saturating_mul(115).div_ceil(100)
+                };
+                Some(increased.min(self.max_delay))
+            });
     }
 }
 
@@ -122,29 +117,28 @@ impl FromStr for Delay {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.starts_with('A') {
-            let parts: Vec<&str> = s.split(':').collect();
-            match parts.len() {
-                // Default adaptive parameters
-                1 => return Ok(Self::adaptive(10, 500)),
-                2 => {
-                    if let Some((min, max)) = parts[1].split_once('-') {
-                        let min = min
-                            .parse::<u64>()
-                            .map_err(|_| "Invalid min in adaptive range")?;
-                        let max = max
-                            .parse::<u64>()
-                            .map_err(|_| "Invalid max in adaptive range")?;
-                        if min > max {
-                            return Err("Invalid adaptive range: min is greater than max".into());
-                        }
-                        return Ok(Self::adaptive(min, max));
-                    }
+        if s == "A" {
+            return Ok(Self::adaptive(10, 500));
+        }
 
-                    return Err("Invalid adaptive format. Use 'A' or 'A:min-max'".into());
-                }
-                _ => return Err("Invalid adaptive format".into()),
+        if let Some(range) = s.strip_prefix("A:") {
+            let Some((min, max)) = range.split_once('-') else {
+                return Err("Invalid adaptive format. Use 'A' or 'A:min-max'".into());
+            };
+            let min = min
+                .parse::<u64>()
+                .map_err(|_| "Invalid min in adaptive range")?;
+            let max = max
+                .parse::<u64>()
+                .map_err(|_| "Invalid max in adaptive range")?;
+            if min > max {
+                return Err("Invalid adaptive range: min is greater than max".into());
             }
+            return Ok(Self::adaptive(min, max));
+        }
+
+        if s.starts_with('A') {
+            return Err("Invalid adaptive format. Use 'A' or 'A:min-max'".into());
         }
 
         if let Some((min, max)) = s.split_once('-') {
@@ -171,6 +165,94 @@ impl fmt::Display for Delay {
             Self::Adaptive(state) => {
                 write!(f, "Adaptive [{}-{}ms]", state.min_delay, state.max_delay)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_delay_from_str_valid() {
+        assert!(matches!(Delay::from_str("50"), Ok(Delay::Fixed(50))));
+        assert!(matches!(
+            Delay::from_str("10-100"),
+            Ok(Delay::Range(10, 100))
+        ));
+        match Delay::from_str("A").unwrap() {
+            Delay::Adaptive(state) => {
+                assert_eq!(state.min_delay, 10);
+                assert_eq!(state.max_delay, 500);
+            }
+            _ => panic!("Expected Adaptive delay"),
+        }
+        match Delay::from_str("A:5-250").unwrap() {
+            Delay::Adaptive(state) => {
+                assert_eq!(state.min_delay, 5);
+                assert_eq!(state.max_delay, 250);
+            }
+            _ => panic!("Expected Adaptive delay"),
+        }
+    }
+
+    #[test]
+    fn test_delay_from_str_rejects_invalid() {
+        for invalid in [
+            "Afoo",
+            "A:",
+            "A:10",
+            "A:200-10",
+            "A:10-200:300",
+            "200-10",
+            "abc",
+        ] {
+            assert!(
+                Delay::from_str(invalid).is_err(),
+                "Expected '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_adaptive_delay_windowed_recovery() {
+        let delay = Delay::adaptive(10, 500);
+        for _ in 0..100 {
+            delay.report_query_result(false);
+        }
+        assert_eq!(delay.get_delay(), 500);
+
+        // 10 clean windows of 20 queries should decay delay toward min_delay
+        for _ in 0..200 {
+            delay.report_query_result(true);
+        }
+        let recovered = delay.get_delay();
+        assert!(
+            (10..150).contains(&recovered),
+            "Expected recovered delay < 150ms, got {recovered}ms"
+        );
+    }
+
+    #[test]
+    fn test_adaptive_delay_concurrent_bounds() {
+        use std::thread;
+
+        let delay = Delay::adaptive(10, 200);
+        let mut handles = Vec::new();
+
+        for i in 0..8 {
+            let d = delay.clone();
+            handles.push(thread::spawn(move || {
+                for j in 0..250 {
+                    d.report_query_result((i + j) % 2 == 0);
+                    let cur = d.get_delay();
+                    assert!((10..=200).contains(&cur), "Delay out of bounds: {cur}");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
         }
     }
 }
