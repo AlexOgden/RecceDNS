@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     dns::{async_resolver::AsyncResolver, protocol::QueryType},
-    io::validation::parse_ipv4_with_port,
+    io::{cli::PROGRESS_TICK_CHARS, validation::parse_ipv4_with_port},
     log_error, log_info, log_success, log_warn,
     network::types::TransportProtocol,
 };
@@ -24,9 +24,6 @@ const ROOT_SERVER: &str = "root-servers.net";
 /// Max resolvers probed at once (each probe sends 2 queries).
 /// Bounds open sockets/TCP connections and in-flight query IDs.
 const MAX_CONCURRENT_CHECKS: usize = 256;
-
-/// Spinner tick characters for the progress bar.
-const PROGRESS_TICK_CHARS: &str = "/|\\- ";
 
 /// Outcome of probing a single DNS resolver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,36 +157,28 @@ pub fn strip_comment(s: &str) -> &str {
         .map_or(without_hash, |idx| &without_hash[..idx])
 }
 
+fn iter_resolver_entries(input: &str) -> impl Iterator<Item = &str> {
+    input.lines().flat_map(|line| {
+        line.split(',')
+            .map(strip_comment)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
 /// Parses a comma-separated list of resolver strings into trimmed, non-empty elements,
 /// ignoring comments starting with `#` or `//` (both full-line and inline).
 #[must_use]
 pub fn parse_resolver_list(input: &str) -> Vec<String> {
-    input
-        .lines()
-        .flat_map(|line| {
-            line.split(',')
-                .map(strip_comment)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .collect()
+    iter_resolver_entries(input).map(str::to_string).collect()
 }
 
 /// Parses resolver entries directly into `SocketAddr`s without intermediate `String` allocations.
 /// Handles multi-line input, comma-separated entries, comments (`#` or `//`), and whitespace.
 pub fn parse_resolvers_str(input: &str) -> Result<Vec<SocketAddr>> {
-    let mut resolvers = Vec::new();
-    for line in input.lines() {
-        for entry in line.split(',') {
-            let entry = strip_comment(entry).trim();
-            if entry.is_empty() {
-                continue;
-            }
-            resolvers.push(parse_ipv4_with_port(entry)?);
-        }
-    }
-    Ok(resolvers)
+    iter_resolver_entries(input)
+        .map(parse_ipv4_with_port)
+        .collect()
 }
 
 /// Loads resolver entries from a file and parses them directly into `SocketAddr`s.
@@ -416,7 +405,10 @@ pub async fn initialize_resolvers(
     no_dns_check: bool,
     transport_protocol: &TransportProtocol,
 ) -> Result<Vec<SocketAddr>> {
-    let resolvers = load_resolvers(dns_resolvers_arg)?;
+    let arg_owned = dns_resolvers_arg.to_owned();
+    let resolvers = tokio::task::spawn_blocking(move || load_resolvers(&arg_owned))
+        .await
+        .map_err(|e| anyhow!("Resolver loading task failed: {e}"))??;
     ensure!(
         !resolvers.is_empty(),
         "No DNS resolvers provided! At least one resolver must be specified."
@@ -656,6 +648,25 @@ mod tests {
         assert_eq!(
             parsed,
             vec![make_addr([1, 1, 1, 1], 53), make_addr([8, 8, 8, 8], 853),]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_initialize_resolvers_no_dns_check_from_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "reccedns_init_resolvers_{}.txt",
+            rand::random::<u32>()
+        ));
+        std::fs::write(&tmp, "1.1.1.1\n8.8.8.8:5353\n1.1.1.1:53\n").unwrap();
+
+        let loaded = initialize_resolvers(tmp.to_str().unwrap(), true, &TransportProtocol::UDP)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(
+            loaded,
+            vec![make_addr([1, 1, 1, 1], 53), make_addr([8, 8, 8, 8], 5353)]
         );
     }
 }
