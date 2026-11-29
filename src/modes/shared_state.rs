@@ -134,13 +134,6 @@ impl LookupContext {
         self.perform_query(fqdn, query_type).await
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
-        )
-    )]
     pub async fn execute_plan(
         &self,
         fqdn: &str,
@@ -318,13 +311,6 @@ impl LookupContext {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
-    )
-)]
 fn format_query_result_line(
     args: &CommandArgs,
     label: &str,
@@ -363,13 +349,6 @@ fn format_query_result_line(
     Some(message)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
-    )
-)]
 pub fn print_query_result(
     args: &CommandArgs,
     label: &str,
@@ -382,13 +361,6 @@ pub fn print_query_result(
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
-    )
-)]
 fn format_query_error_line(
     args: &CommandArgs,
     label: &str,
@@ -432,13 +404,6 @@ fn format_query_error_line(
     Some(message)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
-    )
-)]
 pub fn print_query_error(
     args: &CommandArgs,
     label: &str,
