@@ -268,6 +268,7 @@ impl ResolverPool {
     pub const MAX_COOLDOWN: Duration = Duration::from_secs(60);
     pub const DEFAULT_MAX_IN_FLIGHT: usize = 32;
 
+    #[cfg(test)]
     #[must_use]
     pub fn new(resolvers: Vec<SocketAddr>, use_random: bool) -> Self {
         Self::with_max_in_flight(resolvers, use_random, Self::DEFAULT_MAX_IN_FLIGHT)
