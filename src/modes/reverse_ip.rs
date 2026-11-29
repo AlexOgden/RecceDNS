@@ -1,129 +1,295 @@
+use std::{
+    fmt::Write as _,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
 use anyhow::Result;
 use colored::Colorize;
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::atomic::Ordering,
-    time::Duration,
-    vec,
-};
+use indicatif::ProgressBar;
 use thiserror::Error;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     dns::{
         async_resolver::AsyncResolver,
         error::DnsError,
-        protocol::{QueryType, RData},
-        resolver_selector::{self, ResolverPool},
+        protocol::{DnsPacket, QueryType, RData},
+        resolver_selector::ResolverPool,
     },
     io::{
         cli::{self, CommandArgs},
-        interrupt, logger,
+        interrupt,
+        json::RecceOutput,
+        logger,
     },
     log_error, log_info, log_success, log_warn,
-    timing::stats::QueryTimer,
+    modes::shared_state::{LookupContext, QueryFailure, QueryPlan},
 };
+
+const MAX_IPV4_RANGE_LEN: u64 = 1 << 24;
+const MAX_IPV6_RANGE_LEN: u128 = 1 << 16;
+
+type PtrQueryOutcome = (
+    IpAddr,
+    Result<(SocketAddr, DnsPacket), QueryFailure>,
+    Duration,
+);
+
+struct PtrCollectionState {
+    found_count: usize,
+    error_count: usize,
+    processed_count: u64,
+    total_query_ms: u64,
+    results_output: Option<RecceOutput>,
+}
 
 pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]) -> Result<()> {
     let interrupted = interrupt::initialize_interrupt_handler()?;
-
     let target_ips = parse_ip(&cmd_args.target)?;
-    let total_ips = target_ips.len() as u64;
+    let total_ips = u64::try_from(target_ips.len()).unwrap_or(u64::MAX);
 
-    let resolver_pool = ResolverPool::new(dns_resolver_list.to_vec(), cmd_args.use_random);
-    let mut query_timer = QueryTimer::new(!cmd_args.no_query_stats);
-    let mut found_count = 0;
+    let progress_bar = (!cmd_args.quiet).then(|| {
+        let pb = cli::setup_progress_bar(total_ips);
+        pb.set_message("Performing reverse PTR lookup...");
+        pb
+    });
+    if !cmd_args.quiet {
+        log_info!(format!(
+            "Performing reverse PTR lookup for {} IP addresses\n",
+            target_ips.len()
+        ));
+    }
 
-    let progress_bar = cli::setup_progress_bar(total_ips);
-    progress_bar.set_message("Performing reverse PTR lookup...");
-    log_info!(format!(
-        "Performing reverse PTR lookup for {} IP addresses\n",
-        target_ips.len()
+    let num_threads = cmd_args
+        .threads
+        .unwrap_or_else(|| crate::cpu::count().saturating_sub(1).max(1));
+    let slot_limit = num_threads.saturating_mul(16).clamp(num_threads, 1024);
+
+    let async_resolver = AsyncResolver::new(None).await?;
+    let resolver_pool = Arc::new(ResolverPool::for_transport(
+        dns_resolver_list.to_vec(),
+        cmd_args.use_random,
+        &cmd_args.transport_protocol,
     ));
+    let query_plan = QueryPlan::new(&[QueryType::PTR]);
+    let lookup_ctx = LookupContext::new(
+        async_resolver.clone(),
+        resolver_pool,
+        cmd_args.transport_protocol.clone(),
+        cmd_args.delay.clone(),
+        query_plan,
+        !cmd_args.no_recursion,
+    )
+    .with_retries(usize::from(!cmd_args.no_retry));
 
-    let async_resolver = AsyncResolver::new(Some(2)).await?;
+    let rx = spawn_ptr_workers(target_ips, lookup_ctx, slot_limit, &interrupted);
+    let state =
+        collect_ptr_results(rx, cmd_args, total_ips, progress_bar.as_ref(), &interrupted).await;
 
-    for (index, ip) in target_ips.iter().enumerate() {
-        if interrupted.load(Ordering::SeqCst) {
-            logger::clear_line();
-            log_warn!("Interrupted by user");
-            break;
-        }
+    if let Some(pb) = progress_bar {
+        pb.finish_and_clear();
+    }
+    async_resolver.shutdown();
 
-        let resolver = resolver_pool
-            .select()
-            .unwrap_or(resolver_selector::DEFAULT_RESOLVER);
-
-        query_timer.start();
-        let query_result = async_resolver
-            .resolve(
-                resolver,
-                &ip.to_string(),
-                &QueryType::PTR,
-                &cmd_args.transport_protocol,
-                !&cmd_args.no_recursion,
-            )
-            .await;
-        query_timer.stop();
-
-        cli::update_progress_bar(&progress_bar, index, total_ips, None, None);
-
-        match query_result {
-            Ok(response) => {
-                let ptr_records: Vec<String> = response
-                    .answers
-                    .iter()
-                    .filter_map(|answer| {
-                        if let RData::PTR(ptr) = &answer.data {
-                            Some(ptr.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let display_record = if ptr_records.is_empty() {
-                    "No PTR record found".to_string()
-                } else {
-                    ptr_records.join(", ")
-                };
-
-                log_success!(format!("{} [{}]", ip, display_record.cyan()));
-                found_count += 1;
-            }
-            Err(error) => {
-                if cmd_args.verbose
-                    || (!matches!(
-                        error,
-                        DnsError::NoRecordsFound | DnsError::NonExistentDomain
-                    ) && !cmd_args.no_print_errors)
-                {
-                    log_error!(format!("{} [{}]", ip, error));
-                }
-            }
-        }
-
-        if let Some(delay_ms) = &cmd_args.delay {
-            tokio::time::sleep(Duration::from_millis(delay_ms.get_delay())).await;
+    if !cmd_args.quiet {
+        log_info!(
+            format!("Found {} PTR records", state.found_count.to_string().bold()),
+            true
+        );
+        if !cmd_args.no_query_stats && state.processed_count > 0 {
+            let avg = state.total_query_ms / state.processed_count;
+            log_info!(format!(
+                "Average query time: {} ms",
+                avg.to_string().bold().bright_yellow()
+            ));
         }
     }
 
-    progress_bar.finish_and_clear();
-
-    log_info!(
-        format!("Found {} PTR records", found_count.to_string().bold()),
-        true
-    );
-
-    if let Some(avg) = query_timer.average() {
-        log_info!(format!(
-            "Average query time: {} ms",
-            avg.to_string().bold().bright_yellow()
-        ));
+    if let (Some(output), Some(json_path)) = (state.results_output, &cmd_args.json) {
+        output.write_to_file_async(json_path).await?;
     }
     Ok(())
 }
 
-// Check if a string is a valid IPv4 or IPv6 address, eithe single or in CIDR notation
-// If the IP is in CIDR notation, expand it to a list of IPs
+fn spawn_ptr_workers(
+    target_ips: Vec<IpAddr>,
+    lookup_ctx: LookupContext,
+    slot_limit: usize,
+    interrupted: &Arc<AtomicBool>,
+) -> mpsc::Receiver<PtrQueryOutcome> {
+    let channel_cap = slot_limit.saturating_mul(2).clamp(32, 2048);
+    let (tx, rx) = mpsc::channel(channel_cap);
+    let semaphore = Arc::new(Semaphore::new(slot_limit));
+    let feeder_interrupted = Arc::clone(interrupted);
+
+    tokio::spawn(async move {
+        for ip in target_ips {
+            if feeder_interrupted.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                break;
+            };
+            let ctx = lookup_ctx.clone();
+            let task_tx = tx.clone();
+            tokio::spawn(async move {
+                let ip_str = ip.to_string();
+                let start = Instant::now();
+                let result = ctx.execute_query(&ip_str, QueryType::PTR).await;
+                let elapsed = start.elapsed();
+                let _ = task_tx.send((ip, result, elapsed)).await;
+                drop(permit);
+            });
+        }
+    });
+
+    rx
+}
+
+async fn collect_ptr_results(
+    mut rx: mpsc::Receiver<PtrQueryOutcome>,
+    cmd_args: &CommandArgs,
+    total_ips: u64,
+    progress_bar: Option<&ProgressBar>,
+    interrupted: &Arc<AtomicBool>,
+) -> PtrCollectionState {
+    let mut state = PtrCollectionState {
+        found_count: 0,
+        error_count: 0,
+        processed_count: 0,
+        total_query_ms: 0,
+        results_output: cmd_args
+            .json
+            .as_ref()
+            .map(|_| RecceOutput::new(cmd_args.target.clone())),
+    };
+    let mut last_pb_update = Instant::now();
+    let mut unrendered_count: u64 = 0;
+
+    while let Some((ip, result, elapsed)) = rx.recv().await {
+        if interrupted.load(Ordering::SeqCst) {
+            if !cmd_args.quiet {
+                logger::clear_line();
+                log_warn!("Interrupted by user");
+            }
+            break;
+        }
+
+        handle_ptr_outcome(ip, result, elapsed, cmd_args, &mut state);
+        unrendered_count += 1;
+
+        if let Some(pb) = progress_bar
+            && (last_pb_update.elapsed() >= Duration::from_millis(50) || unrendered_count >= 50)
+        {
+            cli::update_progress_bar_batch(
+                pb,
+                state.processed_count,
+                total_ips.max(state.processed_count),
+                unrendered_count,
+                Some(state.error_count),
+                cmd_args.delay.as_ref(),
+            );
+            unrendered_count = 0;
+            last_pb_update = Instant::now();
+        }
+    }
+
+    if let Some(pb) = progress_bar
+        && unrendered_count > 0
+    {
+        cli::update_progress_bar_batch(
+            pb,
+            state.processed_count,
+            total_ips.max(state.processed_count),
+            unrendered_count,
+            Some(state.error_count),
+            cmd_args.delay.as_ref(),
+        );
+    }
+
+    state
+}
+
+fn handle_ptr_outcome(
+    ip: IpAddr,
+    result: Result<(SocketAddr, DnsPacket), QueryFailure>,
+    elapsed: Duration,
+    cmd_args: &CommandArgs,
+    state: &mut PtrCollectionState,
+) {
+    state.processed_count += 1;
+    state.total_query_ms = state
+        .total_query_ms
+        .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(0));
+
+    match result {
+        Ok((resolver, response)) => {
+            if !cmd_args.quiet {
+                let mut msg = format!("{}", ip.to_string().bold());
+                if cmd_args.verbose || cmd_args.show_resolver {
+                    let _ = write!(msg, " [resolver: {}]", resolver.to_string().magenta());
+                }
+                if !cmd_args.no_print_records {
+                    let ptr_records: Vec<String> = response
+                        .answers
+                        .iter()
+                        .filter_map(|answer| match &answer.data {
+                            RData::PTR(ptr) => Some(logger::sanitize_terminal(ptr).into_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    let display_record = if ptr_records.is_empty() {
+                        "No PTR record found".to_string()
+                    } else {
+                        ptr_records.join(", ")
+                    };
+                    let _ = write!(msg, " [{}]", display_record.cyan());
+                }
+                log_success!(msg);
+            }
+
+            if let Some(output) = &mut state.results_output {
+                output.add_result(ip.to_string(), response.answers);
+            }
+            state.found_count += 1;
+        }
+        Err(failure) => {
+            if !matches!(
+                failure.error,
+                DnsError::NoRecordsFound | DnsError::NonExistentDomain
+            ) {
+                state.error_count += 1;
+            }
+            if !cmd_args.quiet
+                && !cmd_args.no_print_errors
+                && (cmd_args.verbose
+                    || !matches!(
+                        failure.error,
+                        DnsError::NoRecordsFound | DnsError::NonExistentDomain
+                    ))
+            {
+                let err_text = failure.error.to_string();
+                let clean_err = logger::sanitize_terminal(&err_text);
+                if cmd_args.show_resolver {
+                    log_error!(format!(
+                        "{ip} [resolver: {}] [{clean_err}]",
+                        failure.resolver.to_string().magenta()
+                    ));
+                } else {
+                    log_error!(format!("{ip} [{clean_err}]"));
+                }
+            }
+        }
+    }
+}
+
+// Check if a string is a valid IPv4 or IPv6 address, either single or in CIDR notation.
+// If the IP is in CIDR notation, expand it to a list of IPs.
 #[derive(Error, Debug)]
 pub enum ParseIpError {
     #[error("Invalid CIDR notation")]
@@ -140,6 +306,8 @@ pub enum ParseIpError {
     InvalidRange,
     #[error("Start IP is greater than end IP in range")]
     StartIpGreaterThanEndIp,
+    #[error("IP range too large, resulting in too many IPs")]
+    RangeTooLarge,
 }
 
 fn parse_ip(ip: &str) -> Result<Vec<IpAddr>, ParseIpError> {
@@ -177,9 +345,9 @@ fn expand_cidr(ip_str: &str, cidr_str: &str) -> Result<Vec<IpAddr>, ParseIpError
             if range > 24 {
                 return Err(ParseIpError::CidrPrefixTooSmall);
             }
-            let ips = (0..2u32.pow(range.into()))
-                .map(|i| IpAddr::V4(Ipv4Addr::from(ip_num + i)))
-                .collect();
+            let count = 2u32.pow(range.into());
+            let mut ips = Vec::with_capacity(usize::try_from(count).unwrap_or(usize::MAX));
+            ips.extend((0..count).map(|i| IpAddr::V4(Ipv4Addr::from(ip_num + i))));
             Ok(ips)
         }
         IpAddr::V6(ipv6) => {
@@ -196,12 +364,12 @@ fn expand_cidr(ip_str: &str, cidr_str: &str) -> Result<Vec<IpAddr>, ParseIpError
             if range > 16 {
                 return Err(ParseIpError::CidrPrefixTooSmall);
             }
-            let ips = (0..2u128.pow(range.into()))
-                .map(|i| {
-                    let addr = ip_num + i;
-                    IpAddr::V6(Ipv6Addr::from(addr.to_be_bytes()))
-                })
-                .collect();
+            let count = 2u128.pow(range.into());
+            let mut ips = Vec::with_capacity(usize::try_from(count).unwrap_or(usize::MAX));
+            ips.extend((0..count).map(|i| {
+                let addr = ip_num + i;
+                IpAddr::V6(Ipv6Addr::from(addr.to_be_bytes()))
+            }));
             Ok(ips)
         }
     }
@@ -218,9 +386,14 @@ fn expand_ip_range(start: &str, end: &str) -> Result<Vec<IpAddr>, ParseIpError> 
             if start_num > end_num {
                 return Err(ParseIpError::StartIpGreaterThanEndIp);
             }
-            Ok((start_num..=end_num)
-                .map(|num| IpAddr::V4(Ipv4Addr::from(num)))
-                .collect())
+            let diff = u64::from(end_num - start_num);
+            if diff >= MAX_IPV4_RANGE_LEN {
+                return Err(ParseIpError::RangeTooLarge);
+            }
+            let count = usize::try_from(diff + 1).unwrap_or(usize::MAX);
+            let mut ips = Vec::with_capacity(count);
+            ips.extend((start_num..=end_num).map(|num| IpAddr::V4(Ipv4Addr::from(num))));
+            Ok(ips)
         }
         (IpAddr::V6(start_v6), IpAddr::V6(end_v6)) => {
             let start_num = u128::from_be_bytes(start_v6.octets());
@@ -228,12 +401,16 @@ fn expand_ip_range(start: &str, end: &str) -> Result<Vec<IpAddr>, ParseIpError> 
             if start_num > end_num {
                 return Err(ParseIpError::StartIpGreaterThanEndIp);
             }
-            Ok((start_num..=end_num)
-                .map(|num| {
-                    let octets = num.to_be_bytes();
-                    IpAddr::V6(Ipv6Addr::from(octets))
-                })
-                .collect())
+            let diff = end_num - start_num;
+            if diff >= MAX_IPV6_RANGE_LEN {
+                return Err(ParseIpError::RangeTooLarge);
+            }
+            let count = usize::try_from(diff + 1).unwrap_or(usize::MAX);
+            let mut ips = Vec::with_capacity(count);
+            ips.extend(
+                (start_num..=end_num).map(|num| IpAddr::V6(Ipv6Addr::from(num.to_be_bytes()))),
+            );
+            Ok(ips)
         }
         _ => Err(ParseIpError::InvalidRange),
     }
@@ -341,5 +518,93 @@ mod tests {
         let cidr_str = "110";
         let result = expand_cidr(ip_str, cidr_str);
         assert!(matches!(result, Err(ParseIpError::CidrPrefixTooSmall)));
+    }
+
+    #[test]
+    fn test_expand_ip_range_caps_oversized_ranges() {
+        let oversized_v4 = expand_ip_range("10.0.0.0", "11.0.0.0");
+        assert!(matches!(oversized_v4, Err(ParseIpError::RangeTooLarge)));
+
+        let oversized_v6 = expand_ip_range("2001:db8::", "2001:db8::1:0");
+        assert!(matches!(oversized_v6, Err(ParseIpError::RangeTooLarge)));
+
+        let full_v6_range = expand_ip_range("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+        assert!(matches!(full_v6_range, Err(ParseIpError::RangeTooLarge)));
+    }
+
+    #[tokio::test]
+    async fn test_reverse_ip_concurrent_ptr_with_json_and_quiet() {
+        use crate::dns::protocol::{DnsQuestion, ResourceRecord, ResultCode};
+        use crate::io::packet_buffer::PacketBuffer;
+        use clap::Parser;
+        use tokio::net::UdpSocket;
+
+        let mock_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_socket.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = mock_socket.recv_from(&mut buf).await {
+                let Ok(mut req_pb) = PacketBuffer::from_slice(&buf[..len]) else {
+                    continue;
+                };
+                let Ok(req) = DnsPacket::from_buffer(&mut req_pb) else {
+                    continue;
+                };
+                let Some(q) = req.questions.first() else {
+                    continue;
+                };
+
+                let mut resp = DnsPacket::new();
+                resp.header.id = req.header.id;
+                resp.header.response = true;
+                resp.questions
+                    .push(DnsQuestion::new(q.name.clone(), q.qtype));
+                if q.name.starts_with("1.") {
+                    resp.header.rescode = ResultCode::NOERROR;
+                    resp.answers.push(ResourceRecord {
+                        name: q.name.clone(),
+                        class: 1,
+                        ttl: 60,
+                        data: RData::PTR("host1.example.com".to_string()),
+                    });
+                } else {
+                    resp.header.rescode = ResultCode::NXDOMAIN;
+                }
+                let mut pb = PacketBuffer::new();
+                if resp.write(&mut pb).is_ok() {
+                    let _ = mock_socket.send_to(pb.get_buffer_to_pos(), src).await;
+                }
+            }
+        });
+
+        let json_path = std::env::temp_dir().join(format!(
+            "reccedns_reverse_ip_{}.json",
+            rand::random::<u32>()
+        ));
+        let json_str = json_path.to_str().unwrap().to_string();
+        let cmd_args = CommandArgs::parse_from([
+            "reccedns",
+            "-m",
+            "r",
+            "-t",
+            "192.0.2.1-192.0.2.3",
+            "-d",
+            &mock_addr.to_string(),
+            "--no-retry",
+            "--quiet",
+            "--json",
+            &json_str,
+        ]);
+
+        let res = reverse_ip(&cmd_args, &[mock_addr]).await;
+        server_task.abort();
+        assert!(res.is_ok(), "reverse_ip failed: {res:?}");
+
+        let contents = std::fs::read_to_string(&json_path).unwrap();
+        let _ = std::fs::remove_file(&json_path);
+        assert!(contents.contains("\"domain\": \"192.0.2.1\""));
+        assert!(contents.contains("host1.example.com"));
+        assert!(!contents.contains("\"domain\": \"192.0.2.2\""));
     }
 }
