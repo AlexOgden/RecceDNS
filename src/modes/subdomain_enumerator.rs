@@ -1,43 +1,42 @@
-#![allow(clippy::future_not_send)]
-
-use anyhow::{Result, anyhow};
-use colored::Colorize;
-use rand::RngExt;
-use std::fmt::Write;
-use std::net::SocketAddr;
 use std::{
     collections::HashSet,
-    io::{self},
+    io,
+    net::SocketAddr,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
+
+use anyhow::{Result, anyhow};
+use colored::Colorize;
+use indicatif::ProgressBar;
+use rand::RngExt;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::timing::delay::Delay;
 use crate::{
     dns::{
         async_resolver::AsyncResolver,
         error::DnsError,
-        format::create_query_response_string,
         protocol::{QueryType, RData, ResourceRecord},
-        resolver_selector::{self, ResolverPool},
+        resolver_selector::ResolverPool,
     },
     io::{
         cli::{self, CommandArgs},
         interrupt,
-        json::{Output, RecceOutput},
+        json::RecceOutput,
         logger, wordlist,
     },
-    log_error, log_info, log_question, log_success, log_warn,
-    modes::shared_state::{LookupContext, QueryFailure, QueryPlan},
+    log_info, log_question, log_warn,
+    modes::shared_state::{LookupContext, QueryPlan, print_query_error, print_query_result},
+    timing::delay::Delay,
 };
 
-// A type alias for the result sent between threads.
 type SubdomainResult =
     Result<(String, SocketAddr, HashSet<ResourceRecord>), (String, SocketAddr, DnsError)>;
+
 #[derive(Clone)]
 struct SubdomainContext {
     lookup: LookupContext,
@@ -45,16 +44,15 @@ struct SubdomainContext {
     wildcard_records: Option<HashSet<RData>>,
 }
 
-// Default query types for subdomain enumeration if none provided.
 const DEFAULT_QUERY_TYPES: &[QueryType] = &[QueryType::A, QueryType::AAAA];
+const MAX_MUTATION_ROUNDS: usize = 3;
+const MAX_FQDN_LEN: usize = 253;
 
-#[allow(clippy::too_many_lines)]
 pub async fn enumerate_subdomains(
     cmd_args: &CommandArgs,
     dns_resolver_list: &[SocketAddr],
 ) -> Result<()> {
     let interrupted = interrupt::initialize_interrupt_handler()?;
-
     let wildcard_records = handle_wildcard_prompt(cmd_args, dns_resolver_list).await?;
 
     let query_types: &[QueryType] = match cmd_args.query_types.as_slice() {
@@ -62,6 +60,107 @@ pub async fn enumerate_subdomains(
         qt => qt,
     };
 
+    let mut results_output = cmd_args
+        .json
+        .as_ref()
+        .map(|_| RecceOutput::new(cmd_args.target.clone()));
+    let mutator = build_mutator(cmd_args)?;
+    let wordlist_path = cmd_args
+        .wordlist
+        .as_ref()
+        .ok_or_else(|| anyhow!("Wordlist path is required for subdomain enumeration"))?;
+    let num_threads = cmd_args
+        .threads
+        .unwrap_or_else(|| crate::cpu::count().saturating_sub(1).max(1));
+
+    if !cmd_args.quiet {
+        log_startup_banners(query_types, num_threads);
+    }
+
+    let mut total_subdomains = count_wordlist_lines(wordlist_path.clone()).await;
+    let progress_bar = (!cmd_args.quiet).then(|| cli::setup_progress_bar(total_subdomains));
+
+    let start_time = Instant::now();
+    let slot_limit = num_threads.saturating_mul(64).clamp(num_threads, 4096);
+    let buffer_size = slot_limit.saturating_mul(2).clamp(100, 4096);
+
+    let pool = AsyncResolver::new(None).await?;
+    let shared_context = build_subdomain_context(
+        &pool,
+        cmd_args,
+        dns_resolver_list,
+        query_types,
+        wildcard_records,
+    );
+
+    let config = WorkerRunConfig {
+        shared_context: shared_context.clone(),
+        slot_limit,
+        buffer_size,
+        cmd_args,
+        interrupted: &interrupted,
+        progress_bar: progress_bar.as_ref(),
+    };
+
+    let mut found_count = 0;
+    let mut failed_subdomains: Vec<String> = Vec::new();
+    let mut processed_count: u64 = 0;
+
+    let mut state = WorkerRunState {
+        total_subdomains: &mut total_subdomains,
+        processed_count: &mut processed_count,
+        found_count: &mut found_count,
+        failed_subdomains: &mut failed_subdomains,
+        results_output: &mut results_output,
+    };
+
+    let work_rx =
+        spawn_wordlist_feeder(wordlist_path, &cmd_args.target, slot_limit, &interrupted).await?;
+    let discovered = run_worker_pool(work_rx, &config, &mut state).await;
+
+    let mutations_generated = if let Some(mutator_ref) = &mutator {
+        run_mutation_phase(mutator_ref, discovered, &config, &mut state).await
+    } else {
+        0
+    };
+
+    if let Some(pb) = &progress_bar {
+        pb.finish_and_clear();
+    }
+    pool.shutdown();
+
+    let retry_queries = maybe_retry_failed_subdomains(
+        cmd_args,
+        dns_resolver_list,
+        shared_context.as_ref(),
+        failed_subdomains,
+        &interrupted,
+        &mut found_count,
+        &mut results_output,
+    )
+    .await?;
+
+    if !cmd_args.quiet {
+        let total_queries = shared_context.lookup.total_queries() + retry_queries;
+        let message = format_summary_message(
+            cmd_args.no_query_stats,
+            found_count,
+            start_time.elapsed(),
+            processed_count,
+            mutations_generated,
+            total_queries,
+        );
+        log_info!(message, true);
+    }
+
+    if let (Some(output), Some(file)) = (results_output, &cmd_args.json) {
+        output.write_to_file_async(file).await?;
+    }
+
+    Ok(())
+}
+
+fn log_startup_banners(query_types: &[QueryType], num_threads: usize) {
     log_info!(format!(
         "Using query types: {}",
         query_types
@@ -71,189 +170,211 @@ pub async fn enumerate_subdomains(
             .join(", ")
             .bold()
     ));
-
-    let mut results_output = if cmd_args.json.is_some() {
-        Some(RecceOutput::new(cmd_args.target.clone()))
-    } else {
-        None
-    };
-
-    let mutator =
-        if cmd_args.mutate || cmd_args.mutate_rules.is_some() || cmd_args.mutate_words.is_some() {
-            let engine = crate::modes::mutator::MutationEngine::new(
-                cmd_args.mutate_rules.as_ref(),
-                cmd_args.mutate_words.as_ref(),
-            )?;
-            log_info!(format!("Mutation engine {}", "enabled".bold()));
-            Some(Arc::new(engine))
-        } else {
-            None
-        };
-
-    let wordlist_path = cmd_args
-        .wordlist
-        .as_ref()
-        .ok_or_else(|| anyhow!("Wordlist path is required for subdomain enumeration"))?;
-
-    // Unclamped concurrency
-    let num_threads = cmd_args
-        .threads
-        .unwrap_or_else(|| crate::cpu::count().saturating_sub(1).max(1));
-
     log_info!(format!(
         "Starting subdomain enumeration with {} threads",
         num_threads.to_string().bold()
     ));
+}
 
-    // Fast line counting without loading all strings into memory
-    let mut total_subdomains = wordlist::count_lines(wordlist_path).unwrap_or(0);
-    let progress_bar = cli::setup_progress_bar(total_subdomains);
+async fn maybe_retry_failed_subdomains(
+    cmd_args: &CommandArgs,
+    dns_resolver_list: &[SocketAddr],
+    base_ctx: &SubdomainContext,
+    failed_subdomains: Vec<String>,
+    interrupted: &Arc<AtomicBool>,
+    found_count: &mut usize,
+    results_output: &mut Option<RecceOutput>,
+) -> Result<u64> {
+    if failed_subdomains.is_empty() || cmd_args.no_retry {
+        return Ok(0);
+    }
 
-    let start_time = Instant::now();
+    interrupted.store(false, Ordering::SeqCst);
+    let (success_retries, retry_query_count) = process_failed_subdomains(
+        cmd_args,
+        dns_resolver_list,
+        base_ctx,
+        failed_subdomains,
+        interrupted,
+        results_output,
+    )
+    .await?;
+    *found_count += success_retries;
+    Ok(retry_query_count)
+}
 
-    // Slot limit unclamped from 256
-    let slot_limit = num_threads.saturating_mul(64).clamp(num_threads, 4096);
-    let buffer_size = slot_limit.saturating_mul(2).clamp(100, 4096);
+fn build_mutator(
+    cmd_args: &CommandArgs,
+) -> Result<Option<Arc<crate::modes::mutator::MutationEngine>>> {
+    if cmd_args.mutate || cmd_args.mutate_rules.is_some() || cmd_args.mutate_words.is_some() {
+        let engine = crate::modes::mutator::MutationEngine::new(
+            cmd_args.mutate_rules.as_ref(),
+            cmd_args.mutate_words.as_ref(),
+        )?;
+        if !cmd_args.quiet {
+            log_info!(format!("Mutation engine {}", "enabled".bold()));
+        }
+        Ok(Some(Arc::new(engine)))
+    } else {
+        Ok(None)
+    }
+}
 
-    let query_plan = QueryPlan::new(query_types);
-
-    // Lean connection pool (capped to 16 sockets)
-    let pool = AsyncResolver::new(None).await?;
-
-    let resolver_pool = Arc::new(ResolverPool::new(
+fn build_subdomain_context(
+    pool: &AsyncResolver,
+    cmd_args: &CommandArgs,
+    dns_resolver_list: &[SocketAddr],
+    query_types: &[QueryType],
+    wildcard_records: Option<HashSet<RData>>,
+) -> Arc<SubdomainContext> {
+    let resolver_pool = Arc::new(ResolverPool::for_transport(
         dns_resolver_list.to_vec(),
         cmd_args.use_random,
+        &cmd_args.transport_protocol,
     ));
-    let lookup_context = LookupContext::new(
+    let lookup = LookupContext::new(
         pool.clone(),
         resolver_pool,
         cmd_args.transport_protocol.clone(),
         cmd_args.delay.clone(),
-        query_plan.clone(),
+        QueryPlan::new(query_types),
         !cmd_args.no_recursion,
     )
     .with_retries(usize::from(!cmd_args.no_retry));
-    let shared_context = Arc::new(SubdomainContext {
-        lookup: lookup_context,
+
+    Arc::new(SubdomainContext {
+        lookup,
         target: cmd_args.target.clone(),
-        wildcard_records: wildcard_records.clone(),
-    });
+        wildcard_records,
+    })
+}
 
-    let config = WorkerRunConfig {
-        shared_context: shared_context.clone(),
-        slot_limit,
-        buffer_size,
-        cmd_args,
-        interrupted: &interrupted,
-        progress_bar: &progress_bar,
-    };
+async fn count_wordlist_lines(path: String) -> u64 {
+    tokio::task::spawn_blocking(move || wordlist::count_lines(&path).unwrap_or(0))
+        .await
+        .unwrap_or(0)
+}
 
-    let mut found_count = 0;
-    let mut failed_subdomains: Vec<String> = Vec::new();
-    let mut processed_count: u64 = 0;
+async fn spawn_wordlist_feeder(
+    wordlist_path: &str,
+    target: &str,
+    slot_limit: usize,
+    interrupted: &Arc<AtomicBool>,
+) -> Result<mpsc::Receiver<String>> {
+    let path = PathBuf::from(wordlist_path);
+    let stream = tokio::task::spawn_blocking(move || wordlist::stream_subdomain_list(&path))
+        .await
+        .map_err(|e| anyhow!("Failed to open wordlist task: {e}"))??;
 
-    let mut state = WorkerRunState {
-        total_subdomains,
-        processed_count: &mut processed_count,
-        found_count: &mut found_count,
-        failed_subdomains: &mut failed_subdomains,
-        results_output: &mut results_output,
-    };
-
-    // Phase 1: Wordlist streaming
     let (work_tx, work_rx) = mpsc::channel(slot_limit);
-    let feeder_stream = wordlist::stream_subdomain_list(wordlist_path)?;
-    let feeder_interrupted = interrupted.clone();
-    tokio::spawn(async move {
-        for line_res in feeder_stream {
+    let feeder_interrupted = Arc::clone(interrupted);
+    let target_len = target.len();
+
+    tokio::task::spawn_blocking(move || {
+        for line_res in stream {
             if feeder_interrupted.load(Ordering::SeqCst) {
                 break;
             }
             let Ok(subdomain) = line_res else {
                 continue;
             };
-            if work_tx.send(subdomain).await.is_err() {
+            if !is_valid_subdomain_candidate(&subdomain, target_len) {
+                continue;
+            }
+            if work_tx.blocking_send(subdomain).is_err() {
                 break;
             }
         }
     });
 
-    let mut discovered = run_worker_pool(work_rx, &config, &mut state).await;
+    Ok(work_rx)
+}
 
-    // Phase 2: Mutations if enabled
-    let mut mutations_generated = 0;
-    if let Some(mutator_ref) = &mutator {
-        let mut seen_mutations = HashSet::<String>::new();
-        for sub in &discovered {
-            seen_mutations.insert(sub.clone());
+fn is_valid_subdomain_candidate(subdomain: &str, target_len: usize) -> bool {
+    if subdomain.is_empty() {
+        return false;
+    }
+    if subdomain.len().saturating_add(1).saturating_add(target_len) > MAX_FQDN_LEN {
+        return false;
+    }
+    subdomain
+        .split('.')
+        .all(|label| !label.is_empty() && label.len() <= 63)
+}
+
+async fn run_mutation_phase(
+    mutator: &crate::modes::mutator::MutationEngine,
+    mut discovered: Vec<String>,
+    config: &WorkerRunConfig<'_>,
+    state: &mut WorkerRunState<'_>,
+) -> u64 {
+    let mut mutations_generated = 0u64;
+    let mut seen_mutations: HashSet<String> = discovered.iter().cloned().collect();
+    let target_len = config.cmd_args.target.len();
+
+    for _round in 0..MAX_MUTATION_ROUNDS {
+        if discovered.is_empty() || config.interrupted.load(Ordering::SeqCst) {
+            break;
         }
 
-        while !discovered.is_empty() && !interrupted.load(Ordering::SeqCst) {
-            let mut mutations = Vec::new();
-            for sub in &discovered {
-                for mutated in mutator_ref.mutate(sub) {
-                    if seen_mutations.insert(mutated.clone()) {
-                        mutations.push(mutated);
-                    }
-                }
-            }
-
-            if mutations.is_empty() {
-                break;
-            }
-
-            let mutation_count = mutations.len() as u64;
-            total_subdomains += mutation_count;
-            mutations_generated += mutation_count;
-            state.total_subdomains = total_subdomains;
-            config.progress_bar.set_length(total_subdomains);
-
-            let (mut_work_tx, mut_work_rx) = mpsc::channel(slot_limit);
-            let mut_interrupted = interrupted.clone();
-            tokio::spawn(async move {
-                for mutated in mutations {
-                    if mut_interrupted.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if mut_work_tx.send(mutated).await.is_err() {
-                        break;
-                    }
-                }
-            });
-
-            discovered = run_worker_pool(mut_work_rx, &config, &mut state).await;
+        let mutations =
+            collect_mutation_candidates(mutator, &discovered, &mut seen_mutations, target_len);
+        if mutations.is_empty() {
+            break;
         }
+
+        let mutation_count = mutations.len() as u64;
+        *state.total_subdomains += mutation_count;
+        mutations_generated += mutation_count;
+        if let Some(pb) = config.progress_bar {
+            pb.set_length(*state.total_subdomains);
+        }
+
+        let (mut_work_tx, mut_work_rx) = mpsc::channel(config.slot_limit);
+        let mut_interrupted = Arc::clone(config.interrupted);
+        tokio::spawn(async move {
+            for mutated in mutations {
+                if mut_interrupted.load(Ordering::SeqCst) {
+                    break;
+                }
+                if mut_work_tx.send(mutated).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        discovered = run_worker_pool(mut_work_rx, config, state).await;
     }
 
-    progress_bar.finish_and_clear();
+    mutations_generated
+}
 
-    pool.shutdown();
+fn collect_mutation_candidates(
+    mutator: &crate::modes::mutator::MutationEngine,
+    discovered: &[String],
+    seen: &mut HashSet<String>,
+    target_len: usize,
+) -> Vec<String> {
+    let mut mutations = Vec::new();
+    for sub in discovered {
+        for mutated in mutator.mutate(sub) {
+            if is_valid_subdomain_candidate(&mutated, target_len) && seen.insert(mutated.clone()) {
+                mutations.push(mutated);
+            }
+        }
+    }
+    mutations
+}
 
-    let retry_queries = if !failed_subdomains.is_empty() && !cmd_args.no_retry {
-        interrupted.store(false, Ordering::SeqCst);
-        // Use a lean resolver pool for retries
-        let retry_pool = AsyncResolver::new(None).await?;
-        let (success_retries, retry_query_count) = process_failed_subdomains(
-            cmd_args,
-            &retry_pool,
-            dns_resolver_list,
-            failed_subdomains,
-            &interrupted,
-            &query_plan,
-            shared_context.wildcard_records.clone(),
-        )
-        .await;
-        found_count += success_retries;
-        retry_pool.shutdown();
-        retry_query_count
-    } else {
-        0
-    };
-
-    let elapsed_time = start_time.elapsed();
-    let total_queries = shared_context.lookup.total_queries() + retry_queries;
-
-    let message = if cmd_args.no_query_stats {
+fn format_summary_message(
+    no_query_stats: bool,
+    found_count: usize,
+    elapsed_time: Duration,
+    processed_count: u64,
+    mutations_generated: u64,
+    total_queries: u64,
+) -> String {
+    if no_query_stats {
         format!(
             "Done! Found {} subdomains in {:.2?}",
             found_count.to_string().bold(),
@@ -276,15 +397,7 @@ pub async fn enumerate_subdomains(
             processed_count.to_string().bold(),
             total_queries.to_string().bold()
         )
-    };
-
-    log_info!(message, true);
-
-    if let (Some(output), Some(file)) = (&results_output, &cmd_args.json) {
-        output.write_to_file(file)?;
     }
-
-    Ok(())
 }
 
 struct WorkerRunConfig<'a> {
@@ -293,11 +406,11 @@ struct WorkerRunConfig<'a> {
     buffer_size: usize,
     cmd_args: &'a CommandArgs,
     interrupted: &'a Arc<AtomicBool>,
-    progress_bar: &'a indicatif::ProgressBar,
+    progress_bar: Option<&'a ProgressBar>,
 }
 
 struct WorkerRunState<'a> {
-    total_subdomains: u64,
+    total_subdomains: &'a mut u64,
     processed_count: &'a mut u64,
     found_count: &'a mut usize,
     failed_subdomains: &'a mut Vec<String>,
@@ -305,64 +418,81 @@ struct WorkerRunState<'a> {
 }
 
 async fn run_worker_pool(
-    work_rx: mpsc::Receiver<String>,
+    mut work_rx: mpsc::Receiver<String>,
     config: &WorkerRunConfig<'_>,
     state: &mut WorkerRunState<'_>,
 ) -> Vec<String> {
     let (result_tx, mut result_rx) = mpsc::channel(config.buffer_size);
-    let work_rx = Arc::new(tokio::sync::Mutex::new(work_rx));
+    let semaphore = Arc::new(Semaphore::new(config.slot_limit));
+    let feeder_ctx = config.shared_context.clone();
+    let feeder_interrupted = Arc::clone(config.interrupted);
 
-    for _ in 0..config.slot_limit {
-        let rx = work_rx.clone();
-        let r_tx = result_tx.clone();
-        let ctx = config.shared_context.clone();
-        let inter = Arc::clone(config.interrupted);
-        tokio::spawn(async move {
-            loop {
-                if inter.load(Ordering::SeqCst) {
-                    break;
-                }
-                let subdomain = {
-                    let mut guard = rx.lock().await;
-                    guard.recv().await
-                };
-                let Some(subdomain) = subdomain else {
-                    break;
-                };
-                let outcome = resolve_subdomain(ctx.as_ref(), &subdomain).await;
-                if r_tx.send(outcome).await.is_err() {
-                    break;
-                }
+    tokio::spawn(async move {
+        while let Some(subdomain) = work_rx.recv().await {
+            if feeder_interrupted.load(Ordering::SeqCst) {
+                break;
             }
-        });
-    }
-    drop(result_tx);
+            let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                break;
+            };
+            let ctx = feeder_ctx.clone();
+            let task_tx = result_tx.clone();
+            tokio::spawn(async move {
+                let outcome = resolve_subdomain(ctx.as_ref(), &subdomain).await;
+                let _ = task_tx.send(outcome).await;
+                drop(permit);
+            });
+        }
+    });
 
+    collect_worker_outcomes(&mut result_rx, config, state).await
+}
+
+async fn collect_worker_outcomes(
+    result_rx: &mut mpsc::Receiver<SubdomainResult>,
+    config: &WorkerRunConfig<'_>,
+    state: &mut WorkerRunState<'_>,
+) -> Vec<String> {
     let mut discovered = Vec::new();
     let mut last_pb_update = Instant::now();
     let mut unrendered_count: u64 = 0;
 
     while let Some(received) = result_rx.recv().await {
         if config.interrupted.load(Ordering::SeqCst) {
-            logger::clear_line();
-            log_warn!("Interrupted by user");
+            if !config.cmd_args.quiet {
+                logger::clear_line();
+                log_warn!("Interrupted by user");
+            }
             break;
         }
 
         match received {
             Ok((subdomain, resolver, results)) => {
                 *state.found_count += 1;
-                print_query_result(config.cmd_args, &subdomain, resolver, Some(&results));
+                print_query_result(
+                    config.cmd_args,
+                    &subdomain,
+                    Some(&config.cmd_args.target),
+                    resolver,
+                    Some(&results),
+                );
 
                 if let Some(output) = state.results_output.as_mut() {
-                    let records: Vec<ResourceRecord> = results.iter().cloned().collect();
-                    output.add_result(format!("{}.{}", subdomain, config.cmd_args.target), records);
+                    let records: Vec<ResourceRecord> = results.into_iter().collect();
+                    output.add_result(format!("{subdomain}.{}", config.cmd_args.target), records);
                 }
 
                 discovered.push(subdomain);
             }
             Err((subdomain, resolver, error)) => {
-                print_query_error(config.cmd_args, &subdomain, resolver, &error, false);
+                print_query_error(
+                    config.cmd_args,
+                    &subdomain,
+                    Some(&config.cmd_args.target),
+                    resolver,
+                    &error,
+                    false,
+                );
                 match error {
                     DnsError::NoRecordsFound | DnsError::NonExistentDomain => {}
                     _ => state.failed_subdomains.push(subdomain),
@@ -373,11 +503,13 @@ async fn run_worker_pool(
         *state.processed_count += 1;
         unrendered_count += 1;
 
-        if last_pb_update.elapsed() >= Duration::from_millis(50) || unrendered_count >= 100 {
+        if let Some(pb) = config.progress_bar
+            && (last_pb_update.elapsed() >= Duration::from_millis(50) || unrendered_count >= 100)
+        {
             cli::update_progress_bar_batch(
-                config.progress_bar,
+                pb,
                 *state.processed_count,
-                state.total_subdomains.max(*state.processed_count),
+                (*state.total_subdomains).max(*state.processed_count),
                 unrendered_count,
                 Some(state.failed_subdomains.len()),
                 config.cmd_args.delay.as_ref(),
@@ -387,11 +519,13 @@ async fn run_worker_pool(
         }
     }
 
-    if unrendered_count > 0 {
+    if let Some(pb) = config.progress_bar
+        && unrendered_count > 0
+    {
         cli::update_progress_bar_batch(
-            config.progress_bar,
+            pb,
             *state.processed_count,
-            state.total_subdomains.max(*state.processed_count),
+            (*state.total_subdomains).max(*state.processed_count),
             unrendered_count,
             Some(state.failed_subdomains.len()),
             config.cmd_args.delay.as_ref(),
@@ -402,100 +536,56 @@ async fn run_worker_pool(
 }
 
 async fn resolve_subdomain(ctx: &SubdomainContext, subdomain: &str) -> SubdomainResult {
-    let fqdn = format!("{}.{}", subdomain, ctx.target);
-    let mut aggregated = HashSet::new();
-    let mut first_failure: Option<QueryFailure> = None;
-    let mut success_resolver: Option<SocketAddr> = None;
-
-    let primary_result = ctx
+    let fqdn = format!("{subdomain}.{}", ctx.target);
+    match ctx
         .lookup
-        .execute_query(&fqdn, ctx.lookup.query_plan.primary)
-        .await;
-
-    match primary_result {
-        Ok((resolver, packet)) => {
-            aggregated.extend(packet.answers);
-            success_resolver = Some(resolver);
-        }
-        Err(failure) => {
-            let terminal = matches!(failure.error, DnsError::NonExistentDomain);
-            if ctx.lookup.query_plan.gate_followups_on_primary_hit && terminal {
-                return Err((subdomain.to_string(), failure.resolver, failure.error));
-            }
-            first_failure = Some(failure);
-        }
-    }
-
-    for query_type in &ctx.lookup.query_plan.follow_ups {
-        match ctx.lookup.execute_query(&fqdn, *query_type).await {
-            Ok((resolver, packet)) => {
-                if success_resolver.is_none() {
-                    success_resolver = Some(resolver);
-                }
-                aggregated.extend(packet.answers);
-            }
-            Err(failure) => {
-                if first_failure.is_none() {
-                    first_failure = Some(failure);
-                }
-            }
-        }
-    }
-
-    if let Some(wildcard_set) = &ctx.wildcard_records {
-        aggregated.retain(|record| !wildcard_set.contains(&record.data));
-    }
-
-    if !aggregated.is_empty() {
-        let resolver = success_resolver.unwrap_or(resolver_selector::DEFAULT_RESOLVER);
-        Ok((subdomain.to_string(), resolver, aggregated))
-    } else if let Some(failure) = first_failure {
-        Err((subdomain.to_string(), failure.resolver, failure.error))
-    } else {
-        Err((
-            subdomain.to_string(),
-            resolver_selector::DEFAULT_RESOLVER,
-            DnsError::NoRecordsFound,
-        ))
+        .execute_plan(&fqdn, ctx.wildcard_records.as_ref())
+        .await
+    {
+        Ok((resolver, records)) => Ok((subdomain.to_string(), resolver, records)),
+        Err(failure) => Err((subdomain.to_string(), failure.resolver, failure.error)),
     }
 }
 
 async fn process_failed_subdomains(
     cmd_args: &CommandArgs,
-    pool: &AsyncResolver,
     dns_resolvers: &[SocketAddr],
+    base_ctx: &SubdomainContext,
     failed_subdomains: Vec<String>,
     interrupt: &Arc<AtomicBool>,
-    query_plan: &QueryPlan,
-    wildcard_records: Option<HashSet<RData>>,
-) -> (usize, u64) {
-    log_info!(
-        format!(
-            "Retrying {} failed subdomains",
-            failed_subdomains.len().to_string().bold(),
-        ),
-        true
-    );
-    let adaptive_delay = Delay::adaptive(75, 750);
-    let retry_delay = adaptive_delay.clone();
-    let retry_resolver_pool = Arc::new(ResolverPool::new(
+    results_output: &mut Option<RecceOutput>,
+) -> Result<(usize, u64)> {
+    if !cmd_args.quiet {
+        log_info!(
+            format!(
+                "Retrying {} failed subdomains",
+                failed_subdomains.len().to_string().bold(),
+            ),
+            true
+        );
+    }
+
+    let retry_pool = AsyncResolver::new(None).await?;
+    let retry_delay = Delay::adaptive(75, 750);
+    let retry_resolver_pool = Arc::new(ResolverPool::for_transport(
         dns_resolvers.to_vec(),
         cmd_args.use_random,
+        &cmd_args.transport_protocol,
     ));
 
     let retry_lookup = LookupContext::new(
-        pool.clone(),
+        retry_pool.clone(),
         retry_resolver_pool,
         cmd_args.transport_protocol.clone(),
         Some(retry_delay),
-        query_plan.clone(),
+        base_ctx.lookup.query_plan.clone(),
         !cmd_args.no_recursion,
     )
     .with_retries(0);
     let retry_context = Arc::new(SubdomainContext {
         lookup: retry_lookup,
-        target: cmd_args.target.clone(),
-        wildcard_records,
+        target: base_ctx.target.clone(),
+        wildcard_records: base_ctx.wildcard_records.clone(),
     });
 
     let num_threads = cmd_args
@@ -506,20 +596,17 @@ async fn process_failed_subdomains(
     let (retry_tx, mut retry_rx) = mpsc::channel(retry_concurrency * 2);
 
     let feeder_interrupted = Arc::clone(interrupt);
-    let feeder_sem = retry_semaphore.clone();
     let feeder_ctx = retry_context.clone();
-    let feeder_tx = retry_tx.clone();
-
     tokio::spawn(async move {
         for subdomain in failed_subdomains {
             if feeder_interrupted.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(permit) = feeder_sem.clone().acquire_owned().await else {
+            let Ok(permit) = retry_semaphore.clone().acquire_owned().await else {
                 break;
             };
             let ctx = feeder_ctx.clone();
-            let task_tx = feeder_tx.clone();
+            let task_tx = retry_tx.clone();
             tokio::spawn(async move {
                 let outcome = resolve_subdomain(ctx.as_ref(), &subdomain).await;
                 let _ = task_tx.send(outcome).await;
@@ -527,7 +614,6 @@ async fn process_failed_subdomains(
             });
         }
     });
-    drop(retry_tx);
 
     let mut found_count = 0;
     while let Some(result) = retry_rx.recv().await {
@@ -537,29 +623,36 @@ async fn process_failed_subdomains(
 
         match result {
             Ok((name, resolver, results)) => {
-                adaptive_delay.report_query_result(true);
-                print_query_result(cmd_args, &name, resolver, Some(&results));
+                print_query_result(
+                    cmd_args,
+                    &name,
+                    Some(&cmd_args.target),
+                    resolver,
+                    Some(&results),
+                );
+                if let Some(output) = results_output.as_mut() {
+                    let records: Vec<ResourceRecord> = results.into_iter().collect();
+                    output.add_result(format!("{name}.{}", cmd_args.target), records);
+                }
                 found_count += 1;
             }
             Err((name, resolver, error)) => {
-                let treat_as_failure = matches!(
-                    error,
-                    DnsError::Network(_)
-                        | DnsError::Timeout(_)
-                        | DnsError::Nameserver(_)
-                        | DnsError::InvalidData(_)
-                        | DnsError::ProtocolData(_)
-                        | DnsError::Internal(_)
+                print_query_error(
+                    cmd_args,
+                    &name,
+                    Some(&cmd_args.target),
+                    resolver,
+                    &error,
+                    true,
                 );
-                adaptive_delay.report_query_result(!treat_as_failure);
-                print_query_error(cmd_args, &name, resolver, &error, true);
             }
         }
     }
 
     let total_queries = retry_context.lookup.total_queries();
+    retry_pool.shutdown();
 
-    (found_count, total_queries)
+    Ok((found_count, total_queries))
 }
 
 async fn handle_wildcard_prompt(
@@ -588,34 +681,33 @@ async fn handle_wildcard_prompt(
     Ok(wildcard)
 }
 
+fn next_wildcard_probe(target: &str) -> (String, QueryType) {
+    let mut rng = rand::rng();
+    let random_subdomain: String = (0..8).map(|_| rng.random_range('a'..='z')).collect();
+    let fqdn = format!("{random_subdomain}.{target}");
+    let query_type = DEFAULT_QUERY_TYPES[rng.random_range(0..DEFAULT_QUERY_TYPES.len())];
+    (fqdn, query_type)
+}
+
 async fn check_wildcard_domain(
     args: &CommandArgs,
     dns_resolvers: &[SocketAddr],
 ) -> Result<Option<HashSet<RData>>> {
     const ATTEMPTS: u8 = 3;
 
-    let resolver_pool = AsyncResolver::new(Some(1)).await?;
-
-    let resolver = dns_resolvers
+    let resolver = *dns_resolvers
         .first()
         .ok_or_else(|| anyhow!("No DNS resolvers available"))?;
-
-    let mut rng = rand::rng();
+    let resolver_pool = AsyncResolver::new(Some(1)).await?;
 
     let mut successful_resolutions = 0;
     let mut collected_records = HashSet::new();
 
     for _ in 0..ATTEMPTS {
-        // Generate a random subdomain prefix
-        let random_subdomain: String = (0..8).map(|_| rng.random_range('a'..='z')).collect();
-
-        // Append a unique identifier to avoid DNS caching issues
-        let fqdn = format!("{}.{}", random_subdomain, args.target);
-
-        let query_type = &DEFAULT_QUERY_TYPES[rng.random_range(0..DEFAULT_QUERY_TYPES.len())];
+        let (fqdn, query_type) = next_wildcard_probe(&args.target);
 
         if let Ok(response) = resolver_pool
-            .resolve(*resolver, &fqdn, query_type, &args.transport_protocol, true)
+            .resolve(resolver, &fqdn, &query_type, &args.transport_protocol, true)
             .await
         {
             successful_resolutions += 1;
@@ -624,11 +716,12 @@ async fn check_wildcard_domain(
             }
         }
 
-        // Break early if we already have enough successful resolutions
         if successful_resolutions >= 2 {
             break;
         }
     }
+
+    resolver_pool.shutdown();
 
     if successful_resolutions >= 2 {
         Ok(Some(collected_records))
@@ -637,143 +730,129 @@ async fn check_wildcard_domain(
     }
 }
 
-fn print_query_result(
-    args: &CommandArgs,
-    subdomain: &str,
-    resolver: SocketAddr,
-    records: Option<&HashSet<ResourceRecord>>,
-) {
-    if args.quiet {
-        return;
-    }
-
-    let domain = format!(
-        "{}.{}",
-        subdomain.cyan().bold(),
-        args.target.blue().italic()
-    );
-
-    let mut message = domain;
-
-    if args.verbose || args.show_resolver {
-        let _ = write!(message, " [resolver: {}]", resolver.to_string().magenta());
-    }
-    if !args.no_print_records
-        && let Some(records) = records
-        && !records.is_empty()
-    {
-        let response = create_query_response_string(records);
-        let _ = write!(message, " {response}");
-    }
-    log_success!(message);
-}
-
-fn print_query_error(
-    args: &CommandArgs,
-    subdomain: &str,
-    resolver: SocketAddr,
-    error: &DnsError,
-    retry: bool,
-) {
-    // Skip printing the error if any of the following are true:
-    if args.quiet // 1. Quiet mode: suppress all output.
-    // 2. User requested not to print errors, and this is not a retry.
-    || (args.no_print_errors && !retry)
-    // 3. Not in verbose mode, not a retry, and the error is a "normal" negative response.
-    || (!args.verbose
-        && !retry
-        && matches!(
-            error,
-            DnsError::NoRecordsFound | DnsError::NonExistentDomain
-        ))
-    {
-        return;
-    }
-
-    let domain = format!("{}.{}", subdomain.red().bold(), args.target.blue().italic());
-    let mut message = domain;
-
-    if args.show_resolver {
-        let _ = write!(message, " [resolver: {}]", resolver.to_string().magenta());
-    }
-    let _ = write!(message, " {error}");
-
-    log_error!(message);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dns::protocol::{
-        DnsPacket, DnsQuestion, QueryType, RData, ResourceRecord, ResultCode,
-    };
+    use crate::dns::protocol::{DnsPacket, QueryType, RData, ResourceRecord, ResultCode};
     use crate::io::packet_buffer::PacketBuffer;
     use clap::Parser;
     use std::io::Write;
     use std::net::Ipv4Addr;
 
-    struct FileCleanup(std::path::PathBuf);
+    struct FileCleanup(PathBuf);
     impl Drop for FileCleanup {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
 
-    #[tokio::test]
-    async fn test_enumerate_subdomains_empty_wordlist_finishes_immediately() {
-        // Set up mock DNS server that returns NXDOMAIN immediately for wildcard checks
+    async fn spawn_mock_dns_server<F>(responder: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&DnsPacket) -> (ResultCode, Vec<ResourceRecord>) + Send + Sync + 'static,
+    {
         let mock_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mock_addr = mock_socket.local_addr().unwrap();
 
-        let server_task = tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut buf = [0u8; 512];
-            loop {
-                let Ok((len, src)) = mock_socket.recv_from(&mut buf).await else {
-                    break;
+            while let Ok((len, src)) = mock_socket.recv_from(&mut buf).await {
+                let Ok(mut req_pb) = PacketBuffer::from_slice(&buf[..len]) else {
+                    continue;
                 };
-                if len >= 12 {
-                    let id = u16::from_be_bytes([buf[0], buf[1]]);
-                    let mut response = DnsPacket::new();
-                    response.header.id = id;
-                    response.header.response = true;
-                    response.header.rescode = ResultCode::NXDOMAIN;
-                    let mut pb = PacketBuffer::new();
-                    if response.write(&mut pb).is_ok() {
-                        let _ = mock_socket.send_to(pb.get_buffer_to_pos(), src).await;
-                    }
+                let Ok(req) = DnsPacket::from_buffer(&mut req_pb) else {
+                    continue;
+                };
+                let (rescode, answers) = responder(&req);
+                let mut response = DnsPacket::new();
+                response.header.id = req.header.id;
+                response.header.response = true;
+                response.header.rescode = rescode;
+                response.questions = req.questions;
+                response.answers = answers;
+
+                let mut pb = PacketBuffer::new();
+                if response.write(&mut pb).is_ok() {
+                    let _ = mock_socket.send_to(pb.get_buffer_to_pos(), src).await;
                 }
             }
         });
 
-        // Create an empty temporary wordlist file
-        let empty_path =
-            std::env::temp_dir().join(format!("reccedns_empty_{}.txt", rand::random::<u64>()));
-        std::fs::File::create(&empty_path).unwrap();
-        let _cleanup = FileCleanup(empty_path.clone());
+        (mock_addr, task)
+    }
 
-        let cmd_args = CommandArgs::try_parse_from([
+    fn make_subdomain_args(
+        wordlist: &std::path::Path,
+        resolver: SocketAddr,
+        extra: &[&str],
+    ) -> CommandArgs {
+        let addr_str = resolver.to_string();
+        let mut argv = vec![
             "reccedns",
             "-m",
             "s",
             "-t",
             "example.com",
             "-w",
-            empty_path.to_str().unwrap(),
+            wordlist.to_str().unwrap(),
             "-d",
-            &mock_addr.to_string(),
+            &addr_str,
             "--no-dns-check",
             "--no-welcome",
-            "--no-retry",
             "--quiet",
-        ])
-        .unwrap();
+        ];
+        argv.extend_from_slice(extra);
+        CommandArgs::try_parse_from(argv).unwrap()
+    }
 
+    #[test]
+    fn test_enumerate_subdomains_future_is_send() {
+        fn assert_send<F: Future + Send>(_future: F) {}
+        let path = std::env::temp_dir().join("reccedns_send_check.txt");
+        let addr: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let args = make_subdomain_args(&path, addr, &["--no-retry"]);
+        let resolvers = [addr];
+        assert_send(enumerate_subdomains(&args, &resolvers));
+    }
+
+    #[test]
+    fn test_is_valid_subdomain_candidate_bounds() {
+        assert!(!is_valid_subdomain_candidate("", "example.com".len()));
+        assert!(is_valid_subdomain_candidate("www", "example.com".len()));
+
+        let too_long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(62)
+        );
+        assert!(!is_valid_subdomain_candidate(
+            &too_long,
+            "example.com".len()
+        ));
+
+        let oversized_label = "a".repeat(64);
+        assert!(!is_valid_subdomain_candidate(
+            &oversized_label,
+            "example.com".len()
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_enumerate_subdomains_empty_wordlist_finishes_immediately() {
+        let (mock_addr, server_task) =
+            spawn_mock_dns_server(|_| (ResultCode::NXDOMAIN, vec![])).await;
+        let empty_path =
+            std::env::temp_dir().join(format!("reccedns_empty_{}.txt", rand::random::<u64>()));
+        std::fs::File::create(&empty_path).unwrap();
+        let _cleanup = FileCleanup(empty_path.clone());
+
+        let cmd_args = make_subdomain_args(&empty_path, mock_addr, &["--no-retry"]);
         let start = Instant::now();
         let result = enumerate_subdomains(&cmd_args, &[mock_addr]).await;
         let elapsed = start.elapsed();
 
         server_task.abort();
-
         assert!(result.is_ok(), "enumerate_subdomains failed: {result:?}");
         assert!(
             elapsed < Duration::from_millis(100),
@@ -783,58 +862,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_enumerate_subdomains_empty_wordlist_with_mutator_finishes_immediately() {
-        let mock_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = mock_socket.local_addr().unwrap();
-
-        let server_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            loop {
-                let Ok((len, src)) = mock_socket.recv_from(&mut buf).await else {
-                    break;
-                };
-                if len >= 12 {
-                    let id = u16::from_be_bytes([buf[0], buf[1]]);
-                    let mut response = DnsPacket::new();
-                    response.header.id = id;
-                    response.header.response = true;
-                    response.header.rescode = ResultCode::NXDOMAIN;
-                    let mut pb = PacketBuffer::new();
-                    if response.write(&mut pb).is_ok() {
-                        let _ = mock_socket.send_to(pb.get_buffer_to_pos(), src).await;
-                    }
-                }
-            }
-        });
-
+        let (mock_addr, server_task) =
+            spawn_mock_dns_server(|_| (ResultCode::NXDOMAIN, vec![])).await;
         let empty_path =
             std::env::temp_dir().join(format!("reccedns_empty_mut_{}.txt", rand::random::<u64>()));
         std::fs::File::create(&empty_path).unwrap();
         let _cleanup = FileCleanup(empty_path.clone());
 
-        let cmd_args = CommandArgs::try_parse_from([
-            "reccedns",
-            "-m",
-            "s",
-            "-t",
-            "example.com",
-            "-w",
-            empty_path.to_str().unwrap(),
-            "-d",
-            &mock_addr.to_string(),
-            "--mutate",
-            "--no-dns-check",
-            "--no-welcome",
-            "--no-retry",
-            "--quiet",
-        ])
-        .unwrap();
-
+        let cmd_args = make_subdomain_args(&empty_path, mock_addr, &["--mutate", "--no-retry"]);
         let start = Instant::now();
         let result = enumerate_subdomains(&cmd_args, &[mock_addr]).await;
         let elapsed = start.elapsed();
 
         server_task.abort();
-
         assert!(
             result.is_ok(),
             "enumerate_subdomains failed with mutate: {result:?}"
@@ -847,29 +887,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_enumerate_subdomains_blank_lines_wordlist_finishes_immediately() {
-        let mock_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = mock_socket.local_addr().unwrap();
-
-        let server_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            loop {
-                let Ok((len, src)) = mock_socket.recv_from(&mut buf).await else {
-                    break;
-                };
-                if len >= 12 {
-                    let id = u16::from_be_bytes([buf[0], buf[1]]);
-                    let mut response = DnsPacket::new();
-                    response.header.id = id;
-                    response.header.response = true;
-                    response.header.rescode = ResultCode::NXDOMAIN;
-                    let mut pb = PacketBuffer::new();
-                    if response.write(&mut pb).is_ok() {
-                        let _ = mock_socket.send_to(pb.get_buffer_to_pos(), src).await;
-                    }
-                }
-            }
-        });
-
+        let (mock_addr, server_task) =
+            spawn_mock_dns_server(|_| (ResultCode::NXDOMAIN, vec![])).await;
         let blank_path =
             std::env::temp_dir().join(format!("reccedns_blank_{}.txt", rand::random::<u64>()));
         {
@@ -878,29 +897,12 @@ mod tests {
         }
         let _cleanup = FileCleanup(blank_path.clone());
 
-        let cmd_args = CommandArgs::try_parse_from([
-            "reccedns",
-            "-m",
-            "s",
-            "-t",
-            "example.com",
-            "-w",
-            blank_path.to_str().unwrap(),
-            "-d",
-            &mock_addr.to_string(),
-            "--no-dns-check",
-            "--no-welcome",
-            "--no-retry",
-            "--quiet",
-        ])
-        .unwrap();
-
+        let cmd_args = make_subdomain_args(&blank_path, mock_addr, &["--no-retry"]);
         let start = Instant::now();
         let result = enumerate_subdomains(&cmd_args, &[mock_addr]).await;
         let elapsed = start.elapsed();
 
         server_task.abort();
-
         assert!(result.is_ok(), "enumerate_subdomains failed: {result:?}");
         assert!(
             elapsed < Duration::from_millis(100),
@@ -910,56 +912,26 @@ mod tests {
 
     #[tokio::test]
     async fn test_enumerate_subdomains_resolves_and_finds_subdomain() {
-        let mock_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = mock_socket.local_addr().unwrap();
-
-        let server_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            loop {
-                let Ok((len, src)) = mock_socket.recv_from(&mut buf).await else {
-                    break;
-                };
-                if len >= 12 {
-                    let mut req_buffer = PacketBuffer::new();
-                    if req_buffer.set_data(&buf[..len]).is_err() {
-                        continue;
-                    }
-                    let Ok(req_packet) = DnsPacket::from_buffer(&mut req_buffer) else {
-                        continue;
-                    };
-
-                    let mut response = DnsPacket::new();
-                    response.header.id = req_packet.header.id;
-                    response.header.response = true;
-
-                    let is_www = req_packet
-                        .questions
-                        .iter()
-                        .any(|q| q.name.eq_ignore_ascii_case("www.example.com"));
-
-                    if is_www {
-                        response.header.rescode = ResultCode::NOERROR;
-                        response.questions.push(DnsQuestion::new(
-                            "www.example.com".to_string(),
-                            QueryType::A,
-                        ));
-                        response.answers.push(ResourceRecord {
-                            name: "www.example.com".to_string(),
-                            class: 1,
-                            ttl: 300,
-                            data: RData::A(Ipv4Addr::new(93, 184, 216, 34)),
-                        });
-                    } else {
-                        response.header.rescode = ResultCode::NXDOMAIN;
-                    }
-
-                    let mut pb = PacketBuffer::new();
-                    if response.write(&mut pb).is_ok() {
-                        let _ = mock_socket.send_to(pb.get_buffer_to_pos(), src).await;
-                    }
-                }
+        let (mock_addr, server_task) = spawn_mock_dns_server(|req| {
+            let is_www = req
+                .questions
+                .iter()
+                .any(|q| q.name.eq_ignore_ascii_case("www.example.com") && q.qtype == QueryType::A);
+            if is_www {
+                (
+                    ResultCode::NOERROR,
+                    vec![ResourceRecord {
+                        name: "www.example.com".to_string(),
+                        class: 1,
+                        ttl: 300,
+                        data: RData::A(Ipv4Addr::new(93, 184, 216, 34)),
+                    }],
+                )
+            } else {
+                (ResultCode::NXDOMAIN, vec![])
             }
-        });
+        })
+        .await;
 
         let test_path =
             std::env::temp_dir().join(format!("reccedns_test_find_{}.txt", rand::random::<u64>()));
@@ -969,33 +941,140 @@ mod tests {
         }
         let _cleanup = FileCleanup(test_path.clone());
 
-        let cmd_args = CommandArgs::try_parse_from([
-            "reccedns",
-            "-m",
-            "s",
-            "-t",
-            "example.com",
-            "-w",
-            test_path.to_str().unwrap(),
-            "-d",
-            &mock_addr.to_string(),
-            "--no-dns-check",
-            "--no-welcome",
-            "--no-retry",
-            "--quiet",
-        ])
-        .unwrap();
-
+        let cmd_args = make_subdomain_args(&test_path, mock_addr, &["--no-retry"]);
         let start = Instant::now();
         let result = enumerate_subdomains(&cmd_args, &[mock_addr]).await;
         let elapsed = start.elapsed();
 
         server_task.abort();
-
         assert!(result.is_ok(), "enumerate_subdomains failed: {result:?}");
         assert!(
             elapsed < Duration::from_millis(500),
             "enumerate_subdomains took too long ({elapsed:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn test_process_failed_subdomains_saves_retry_hits_to_json() {
+        let (mock_addr, server_task) = spawn_mock_dns_server(|req| {
+            let is_retry_hit = req.questions.iter().any(|q| {
+                q.name.eq_ignore_ascii_case("retry.example.com") && q.qtype == QueryType::A
+            });
+            if is_retry_hit {
+                (
+                    ResultCode::NOERROR,
+                    vec![ResourceRecord {
+                        name: "retry.example.com".to_string(),
+                        class: 1,
+                        ttl: 60,
+                        data: RData::A(Ipv4Addr::new(10, 20, 30, 40)),
+                    }],
+                )
+            } else {
+                (ResultCode::NXDOMAIN, vec![])
+            }
+        })
+        .await;
+
+        let dummy_wl =
+            std::env::temp_dir().join(format!("reccedns_retry_wl_{}.txt", rand::random::<u64>()));
+        std::fs::File::create(&dummy_wl).unwrap();
+        let _cleanup = FileCleanup(dummy_wl.clone());
+
+        let cmd_args = make_subdomain_args(&dummy_wl, mock_addr, &[]);
+        let pool = AsyncResolver::new(Some(1)).await.unwrap();
+        let resolvers = [mock_addr];
+        let base_ctx = build_subdomain_context(&pool, &cmd_args, &resolvers, &[QueryType::A], None);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let mut results_output = Some(RecceOutput::new("example.com".to_string()));
+
+        let (found, _) = process_failed_subdomains(
+            &cmd_args,
+            &resolvers,
+            base_ctx.as_ref(),
+            vec!["retry".to_string(), "missing".to_string()],
+            &interrupted,
+            &mut results_output,
+        )
+        .await
+        .unwrap();
+
+        pool.shutdown();
+        server_task.abort();
+
+        assert_eq!(found, 1);
+        let output = results_output.unwrap();
+        assert_eq!(output.results.len(), 1);
+        assert_eq!(output.results[0].domain, "retry.example.com");
+    }
+
+    #[tokio::test]
+    async fn test_mutation_phase_caps_at_max_rounds() {
+        let (mock_addr, server_task) = spawn_mock_dns_server(|req| {
+            if let Some(q) = req.questions.first()
+                && q.qtype == QueryType::A
+            {
+                return (
+                    ResultCode::NOERROR,
+                    vec![ResourceRecord {
+                        name: q.name.clone(),
+                        class: 1,
+                        ttl: 60,
+                        data: RData::A(Ipv4Addr::new(127, 0, 0, 2)),
+                    }],
+                );
+            }
+            (ResultCode::NXDOMAIN, vec![])
+        })
+        .await;
+
+        let words_path =
+            std::env::temp_dir().join(format!("reccedns_mut_words_{}.txt", rand::random::<u64>()));
+        let rules_path =
+            std::env::temp_dir().join(format!("reccedns_mut_rules_{}.txt", rand::random::<u64>()));
+        std::fs::write(&words_path, "v1\n").unwrap();
+        std::fs::write(&rules_path, "[sub]-[word]\n").unwrap();
+        let _clean_words = FileCleanup(words_path.clone());
+        let _clean_rules = FileCleanup(rules_path.clone());
+
+        let rules_str = rules_path.to_string_lossy().into_owned();
+        let words_str = words_path.to_string_lossy().into_owned();
+        let mutator =
+            crate::modes::mutator::MutationEngine::new(Some(&rules_str), Some(&words_str)).unwrap();
+        let cmd_args = make_subdomain_args(&words_path, mock_addr, &["--no-retry"]);
+        let pool = AsyncResolver::new(Some(1)).await.unwrap();
+        let shared_context =
+            build_subdomain_context(&pool, &cmd_args, &[mock_addr], &[QueryType::A], None);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let mut total_subdomains = 1u64;
+        let mut processed_count = 0u64;
+        let mut found_count = 0usize;
+        let mut failed_subdomains = Vec::new();
+        let mut results_output = None;
+
+        let config = WorkerRunConfig {
+            shared_context,
+            slot_limit: 4,
+            buffer_size: 16,
+            cmd_args: &cmd_args,
+            interrupted: &interrupted,
+            progress_bar: None,
+        };
+        let mut state = WorkerRunState {
+            total_subdomains: &mut total_subdomains,
+            processed_count: &mut processed_count,
+            found_count: &mut found_count,
+            failed_subdomains: &mut failed_subdomains,
+            results_output: &mut results_output,
+        };
+
+        let generated =
+            run_mutation_phase(&mutator, vec!["api".to_string()], &config, &mut state).await;
+
+        pool.shutdown();
+        server_task.abort();
+
+        assert_eq!(generated, MAX_MUTATION_ROUNDS as u64);
+        assert_eq!(found_count, MAX_MUTATION_ROUNDS);
     }
 }
