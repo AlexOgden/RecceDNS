@@ -7,7 +7,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use super::validation::{self, validate_dns_resolvers};
 use crate::{dns::protocol::QueryType, network::types::TransportProtocol, timing::delay::Delay};
 
-const PROGRESS_TICK_CHARS: &str = "/|\\- ";
+pub const PROGRESS_TICK_CHARS: &str = "/|\\- ";
 
 /// Operation modes for the program
 #[derive(ValueEnum, Clone, Debug, PartialEq, Eq)]
@@ -210,7 +210,7 @@ pub fn setup_basic_spinner() -> ProgressBar {
         ProgressStyle::default_spinner()
             .template("[{spinner:.cyan}] {msg}")
             .unwrap_or_else(|_| ProgressStyle::default_spinner())
-            .tick_chars("/|\\- "),
+            .tick_chars(PROGRESS_TICK_CHARS),
     );
     spinner.enable_steady_tick(Duration::from_millis(100));
     spinner
