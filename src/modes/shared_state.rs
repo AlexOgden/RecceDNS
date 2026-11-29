@@ -1,4 +1,6 @@
 use std::{
+    collections::HashSet,
+    fmt::Write as _,
     net::SocketAddr,
     sync::{
         Arc,
@@ -7,13 +9,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use colored::Colorize;
+
 use crate::{
     dns::{
         async_resolver::AsyncResolver,
         error::DnsError,
-        protocol::{DnsPacket, QueryType},
+        format::create_query_response_string,
+        protocol::{DnsPacket, QueryType, RData, ResourceRecord},
         resolver_selector::{self, ResolverPool},
     },
+    io::{cli::CommandArgs, logger::sanitize_terminal},
+    log_error, log_success,
     network::types::TransportProtocol,
     timing::delay,
 };
@@ -125,6 +132,69 @@ impl LookupContext {
         query_type: QueryType,
     ) -> Result<(SocketAddr, DnsPacket), QueryFailure> {
         self.perform_query(fqdn, query_type).await
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
+        )
+    )]
+    pub async fn execute_plan(
+        &self,
+        fqdn: &str,
+        wildcard_records: Option<&HashSet<RData>>,
+    ) -> Result<(SocketAddr, HashSet<ResourceRecord>), QueryFailure> {
+        let mut aggregated = HashSet::new();
+        let mut first_failure: Option<QueryFailure> = None;
+        let mut success_resolver: Option<SocketAddr> = None;
+
+        match self.execute_query(fqdn, self.query_plan.primary).await {
+            Ok((resolver, packet)) => {
+                aggregated.extend(packet.answers);
+                success_resolver = Some(resolver);
+            }
+            Err(failure) => {
+                let terminal = matches!(failure.error, DnsError::NonExistentDomain);
+                if self.query_plan.gate_followups_on_primary_hit && terminal {
+                    return Err(failure);
+                }
+                first_failure = Some(failure);
+            }
+        }
+
+        for query_type in &self.query_plan.follow_ups {
+            match self.execute_query(fqdn, *query_type).await {
+                Ok((resolver, packet)) => {
+                    if success_resolver.is_none() {
+                        success_resolver = Some(resolver);
+                    }
+                    aggregated.extend(packet.answers);
+                }
+                Err(failure) => {
+                    if first_failure.is_none() {
+                        first_failure = Some(failure);
+                    }
+                }
+            }
+        }
+
+        if let Some(wildcard_set) = wildcard_records {
+            aggregated.retain(|record| !wildcard_set.contains(&record.data));
+        }
+
+        if !aggregated.is_empty() {
+            let resolver = success_resolver.unwrap_or(resolver_selector::DEFAULT_RESOLVER);
+            Ok((resolver, aggregated))
+        } else if let Some(failure) = first_failure {
+            Err(failure)
+        } else {
+            Err(QueryFailure {
+                resolver: success_resolver.unwrap_or(resolver_selector::DEFAULT_RESOLVER),
+                error: DnsError::NoRecordsFound,
+            })
+        }
     }
 
     async fn perform_query(
@@ -248,6 +318,142 @@ impl LookupContext {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
+    )
+)]
+fn format_query_result_line(
+    args: &CommandArgs,
+    label: &str,
+    target_suffix: Option<&str>,
+    resolver: SocketAddr,
+    records: Option<&HashSet<ResourceRecord>>,
+) -> Option<String> {
+    if args.quiet {
+        return None;
+    }
+
+    let clean_label = sanitize_terminal(label);
+    let mut message = target_suffix.map_or_else(
+        || format!("{}", clean_label.as_ref().cyan().bold()),
+        |target| {
+            let clean_target = sanitize_terminal(target);
+            format!(
+                "{}.{}",
+                clean_label.as_ref().cyan().bold(),
+                clean_target.as_ref().blue().italic()
+            )
+        },
+    );
+
+    if args.verbose || args.show_resolver {
+        let _ = write!(message, " [resolver: {}]", resolver.to_string().magenta());
+    }
+    if !args.no_print_records
+        && let Some(records) = records
+        && !records.is_empty()
+    {
+        let response = create_query_response_string(records);
+        let _ = write!(message, " {response}");
+    }
+
+    Some(message)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
+    )
+)]
+pub fn print_query_result(
+    args: &CommandArgs,
+    label: &str,
+    target_suffix: Option<&str>,
+    resolver: SocketAddr,
+    records: Option<&HashSet<ResourceRecord>>,
+) {
+    if let Some(message) = format_query_result_line(args, label, target_suffix, resolver, records) {
+        log_success!(message);
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
+    )
+)]
+fn format_query_error_line(
+    args: &CommandArgs,
+    label: &str,
+    target_suffix: Option<&str>,
+    resolver: SocketAddr,
+    error: &DnsError,
+    is_retry: bool,
+) -> Option<String> {
+    if args.quiet
+        || (args.no_print_errors && !is_retry)
+        || (!args.verbose
+            && !is_retry
+            && matches!(
+                error,
+                DnsError::NoRecordsFound | DnsError::NonExistentDomain
+            ))
+    {
+        return None;
+    }
+
+    let clean_label = sanitize_terminal(label);
+    let mut message = target_suffix.map_or_else(
+        || format!("{}", clean_label.as_ref().red().bold()),
+        |target| {
+            let clean_target = sanitize_terminal(target);
+            format!(
+                "{}.{}",
+                clean_label.as_ref().red().bold(),
+                clean_target.as_ref().blue().italic()
+            )
+        },
+    );
+
+    if args.show_resolver {
+        let _ = write!(message, " [resolver: {}]", resolver.to_string().magenta());
+    }
+    let error_text = error.to_string();
+    let clean_error = sanitize_terminal(&error_text);
+    let _ = write!(message, " {clean_error}");
+
+    Some(message)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into SubdomainEnumerator and TldExpander in Wave 5"
+    )
+)]
+pub fn print_query_error(
+    args: &CommandArgs,
+    label: &str,
+    target_suffix: Option<&str>,
+    resolver: SocketAddr,
+    error: &DnsError,
+    is_retry: bool,
+) {
+    if let Some(message) =
+        format_query_error_line(args, label, target_suffix, resolver, error, is_retry)
+    {
+        log_error!(message);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +542,184 @@ mod tests {
         let result = ctx.execute_query("fail.test", QueryType::A).await;
         assert!(result.is_err());
         assert_eq!(ctx.total_queries(), 1);
+    }
+
+    async fn spawn_mock_plan_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = socket.recv_from(&mut buf).await {
+                let Ok(mut req_pb) = PacketBuffer::from_slice(&buf[..len]) else {
+                    continue;
+                };
+                let Ok(req) = DnsPacket::from_buffer(&mut req_pb) else {
+                    continue;
+                };
+                let Some(q) = req.questions.first() else {
+                    continue;
+                };
+                let mut resp = DnsPacket::new();
+                resp.header.id = req.header.id;
+                resp.header.response = true;
+                resp.questions
+                    .push(DnsQuestion::new(q.name.clone(), q.qtype));
+                match (q.name.as_str(), q.qtype) {
+                    ("nx.test", QueryType::A) => {
+                        resp.header.rescode = ResultCode::NXDOMAIN;
+                    }
+                    ("nx.test", QueryType::AAAA) => {
+                        resp.header.rescode = ResultCode::NOERROR;
+                        resp.answers.push(ResourceRecord {
+                            name: q.name.clone(),
+                            class: 1,
+                            ttl: 60,
+                            data: RData::AAAA("2001:db8::1".parse().unwrap()),
+                        });
+                    }
+                    ("aaaa-only.test", QueryType::AAAA) => {
+                        resp.header.rescode = ResultCode::NOERROR;
+                        resp.answers.push(ResourceRecord {
+                            name: q.name.clone(),
+                            class: 1,
+                            ttl: 60,
+                            data: RData::AAAA("2001:db8::2".parse().unwrap()),
+                        });
+                    }
+                    ("wildcard.test", QueryType::A) => {
+                        resp.header.rescode = ResultCode::NOERROR;
+                        resp.answers.push(ResourceRecord {
+                            name: q.name.clone(),
+                            class: 1,
+                            ttl: 60,
+                            data: RData::A(Ipv4Addr::new(9, 9, 9, 9)),
+                        });
+                    }
+                    _ => {
+                        resp.header.rescode = ResultCode::NOERROR;
+                    }
+                }
+                let mut pb = PacketBuffer::new();
+                if resp.write(&mut pb).is_ok() {
+                    let _ = socket.send_to(pb.get_buffer_to_pos(), src).await;
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_gates_nxdomain_and_runs_followups() {
+        let (addr, server_task) = spawn_mock_plan_server().await;
+        let resolver_pool = Arc::new(ResolverPool::new(vec![addr], false));
+        let pool = AsyncResolver::new(Some(1)).await.unwrap();
+        let query_plan = QueryPlan::new(&[QueryType::A, QueryType::AAAA]);
+        let ctx = LookupContext::new(
+            pool,
+            resolver_pool,
+            TransportProtocol::UDP,
+            None,
+            query_plan,
+            true,
+        )
+        .with_retries(0);
+
+        let nx_res = ctx.execute_plan("nx.test", None).await;
+        assert!(matches!(
+            nx_res,
+            Err(QueryFailure {
+                error: DnsError::NonExistentDomain,
+                ..
+            })
+        ));
+        // Primary A NXDOMAIN must short-circuit follow-up AAAA query.
+        assert_eq!(ctx.total_queries(), 1);
+
+        let aaaa_res = ctx.execute_plan("aaaa-only.test", None).await;
+        assert!(aaaa_res.is_ok());
+        let (_, records) = aaaa_res.unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records.iter().any(|r| matches!(r.data, RData::AAAA(_))));
+
+        let mut wildcard = HashSet::new();
+        wildcard.insert(RData::A(Ipv4Addr::new(9, 9, 9, 9)));
+        let wild_res = ctx.execute_plan("wildcard.test", Some(&wildcard)).await;
+        assert!(matches!(
+            wild_res,
+            Err(QueryFailure {
+                error: DnsError::NoRecordsFound,
+                ..
+            })
+        ));
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn test_format_query_printers_quiet_suppression_and_sanitization() {
+        use clap::Parser;
+
+        colored::control::set_override(false);
+
+        let base_args = CommandArgs::parse_from([
+            "reccedns",
+            "-m",
+            "s",
+            "-t",
+            "example.com",
+            "-d",
+            "1.1.1.1",
+            "-w",
+            "words.txt",
+        ]);
+        let resolver: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let line = format_query_result_line(
+            &base_args,
+            "sub\x1b[31m",
+            Some("example.com"),
+            resolver,
+            None,
+        )
+        .unwrap();
+        assert!(!line.contains('\x1b'));
+        assert!(line.contains("sub[31m.example.com"));
+
+        // Suppressed on normal negative response without verbose/retry
+        let nx = DnsError::NonExistentDomain;
+        assert!(
+            format_query_error_line(&base_args, "sub", Some("example.com"), resolver, &nx, false)
+                .is_none()
+        );
+        // Printed on retry
+        assert!(
+            format_query_error_line(&base_args, "sub", Some("example.com"), resolver, &nx, true)
+                .is_some()
+        );
+
+        let quiet_args = CommandArgs::parse_from([
+            "reccedns",
+            "-m",
+            "s",
+            "-t",
+            "example.com",
+            "-d",
+            "1.1.1.1",
+            "-w",
+            "words.txt",
+            "--quiet",
+            "--json",
+            "out.json",
+        ]);
+        assert!(
+            format_query_result_line(&quiet_args, "sub", Some("example.com"), resolver, None)
+                .is_none()
+        );
+        assert!(
+            format_query_error_line(&quiet_args, "sub", Some("example.com"), resolver, &nx, true)
+                .is_none()
+        );
+        // Verify public printer wrappers honor quiet mode as a no-op.
+        print_query_result(&quiet_args, "sub", Some("example.com"), resolver, None);
+        print_query_error(&quiet_args, "sub", Some("example.com"), resolver, &nx, true);
     }
 }
