@@ -596,6 +596,10 @@ impl AsyncResolver {
             ResultCode::NOTIMP => Err(DnsError::Nameserver("Not Implemented (NOTIMP)".to_owned())),
             ResultCode::REFUSED => Err(DnsError::Nameserver("Refused (REFUSED)".to_owned())),
             ResultCode::FORMERR => Err(DnsError::ProtocolData("Format Error (FORMERR)".to_owned())),
+            other => Err(DnsError::Nameserver(format!(
+                "Nameserver Error (RCODE {})",
+                other as u8
+            ))),
         }
     }
 
