@@ -2,7 +2,8 @@ use anyhow::{Result, anyhow};
 
 pub const INLINE_PACKET_SIZE: usize = 512;
 pub const MAX_PACKET_SIZE: usize = 65_535;
-const MAX_QNAME_JUMPS: usize = 5;
+const MAX_QNAME_JUMPS: usize = 128;
+const DNS_HEADER_LEN: usize = 12;
 const MAX_QNAME_LENGTH: usize = 253;
 
 // Intentional: avoids heap allocation on the hot path for <=512B UDP DNS packets.
@@ -231,7 +232,9 @@ impl PacketBuffer {
     }
 
     pub fn read_qname(&mut self, outstr: &mut String) -> Result<()> {
-        let mut pos = self.pos();
+        let start_pos = self.pos();
+        let mut pos = start_pos;
+        let mut max_offset = start_pos;
         let mut jumped = false;
         let mut jumps_performed = 0;
         let mut decoded_len = 0usize;
@@ -257,6 +260,15 @@ impl PacketBuffer {
                     if offset >= self.len {
                         return Err(anyhow!("Compression pointer out of bounds"));
                     }
+                    // RFC 1035 §4.1.4 compression pointers must point backward within the message
+                    // and cannot point into the fixed 12-byte DNS header.
+                    if start_pos >= DNS_HEADER_LEN && offset < DNS_HEADER_LEN {
+                        return Err(anyhow!("Compression pointer into DNS header"));
+                    }
+                    if offset >= max_offset {
+                        return Err(anyhow!("Compression pointer must point backward"));
+                    }
+                    max_offset = offset;
                     pos = offset;
 
                     jumped = true;
@@ -574,6 +586,54 @@ mod tests {
 
         let mut buffer2 = PacketBuffer::from_slice(&[0x80, 0x00]).unwrap();
         assert!(buffer2.read_qname(&mut outstr).is_err());
+    }
+
+    #[test]
+    fn test_read_qname_rejects_forward_and_header_pointers() {
+        // Forward pointer at offset 12 pointing to offset 20.
+        let mut forward = vec![0u8; 24];
+        forward[12] = 0xC0;
+        forward[13] = 20;
+        forward[20] = 1;
+        forward[21] = b'a';
+        forward[22] = 0;
+        let mut fwd_buf = PacketBuffer::from_slice(&forward).unwrap();
+        fwd_buf.set_pos(12).unwrap();
+        let mut out = String::new();
+        assert!(fwd_buf.read_qname(&mut out).is_err());
+
+        // Header pointer at offset 14 pointing to offset 2 inside 12-byte header.
+        let mut hdr_ptr = vec![0u8; 16];
+        hdr_ptr[14] = 0xC0;
+        hdr_ptr[15] = 2;
+        let mut hdr_buf = PacketBuffer::from_slice(&hdr_ptr).unwrap();
+        hdr_buf.set_pos(14).unwrap();
+        out.clear();
+        assert!(hdr_buf.read_qname(&mut out).is_err());
+    }
+
+    #[test]
+    fn test_read_qname_allows_deep_backward_compression_chain() {
+        let mut data = vec![0u8; 12];
+        // Root base: 1 'a' 3 'com' 0 (at offset 12..19)
+        let mut offset_prev = data.len();
+        data.extend_from_slice(&[1, b'a', 3, b'c', b'o', b'm', 0]);
+
+        // Add 7 backward-compressed labels (b..=h) exceeding old MAX_QNAME_JUMPS = 5.
+        for &ch in b"bcdefgh" {
+            let next_offset = data.len();
+            data.push(1);
+            data.push(ch);
+            data.push(0xC0);
+            data.push(u8::try_from(offset_prev).unwrap());
+            offset_prev = next_offset;
+        }
+
+        let mut buf = PacketBuffer::from_slice(&data).unwrap();
+        buf.set_pos(offset_prev).unwrap();
+        let mut out = String::new();
+        buf.read_qname(&mut out).unwrap();
+        assert_eq!(out, "h.g.f.e.d.c.b.a.com");
     }
 
     #[test]
