@@ -23,6 +23,11 @@ impl AdaptiveDelayState {
     const WINDOW_SIZE: u32 = 20;
 
     const fn new(min_delay: u64, max_delay: u64) -> Self {
+        let (min_delay, max_delay) = if min_delay <= max_delay {
+            (min_delay, max_delay)
+        } else {
+            (max_delay, min_delay)
+        };
         Self {
             min_delay,
             max_delay,
@@ -62,7 +67,8 @@ impl AdaptiveDelayState {
             let _ =
                 self.current_delay
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                        let reduced = (current.saturating_mul(85)) / 100;
+                        let reduced = u64::try_from((u128::from(current) * 85) / 100)
+                            .unwrap_or(self.max_delay);
                         Some(reduced.max(self.min_delay))
                     });
         }
@@ -77,7 +83,8 @@ impl AdaptiveDelayState {
                 let increased = if current <= 1 {
                     current.saturating_add(5)
                 } else {
-                    current.saturating_mul(115).div_ceil(100)
+                    u64::try_from((u128::from(current) * 115).div_ceil(100))
+                        .unwrap_or(self.max_delay)
                 };
                 Some(increased.min(self.max_delay))
             });
@@ -254,5 +261,34 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn test_adaptive_delay_large_values_no_overflow_inversion() {
+        let near_max = u64::MAX - 10;
+        let delay = Delay::adaptive(near_max / 2, near_max);
+        let Delay::Adaptive(state) = &delay else {
+            panic!("Expected Adaptive delay");
+        };
+        state.current_delay.store(near_max - 1, Ordering::Relaxed);
+        delay.report_query_result(false);
+        assert_eq!(delay.get_delay(), near_max);
+
+        for _ in 0..AdaptiveDelayState::WINDOW_SIZE {
+            delay.report_query_result(true);
+        }
+        assert!(delay.get_delay() < near_max);
+        assert!(delay.get_delay() >= near_max / 2);
+    }
+
+    #[test]
+    fn test_adaptive_delay_swaps_inverted_bounds() {
+        let delay = Delay::adaptive(200, 10);
+        let Delay::Adaptive(state) = &delay else {
+            panic!("Expected Adaptive delay");
+        };
+        assert_eq!(state.min_delay, 10);
+        assert_eq!(state.max_delay, 200);
+        assert_eq!(delay.get_delay(), 10);
     }
 }

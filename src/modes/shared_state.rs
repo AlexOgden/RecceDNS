@@ -53,7 +53,14 @@ pub struct QueryFailure {
 impl QueryPlan {
     #[must_use]
     pub fn new(query_types: &[QueryType]) -> Self {
-        if query_types.is_empty() {
+        let mut unique = Vec::with_capacity(query_types.len());
+        for qt in query_types {
+            if !unique.contains(qt) {
+                unique.push(*qt);
+            }
+        }
+
+        if unique.is_empty() {
             return Self {
                 primary: QueryType::A,
                 follow_ups: Vec::new(),
@@ -61,34 +68,46 @@ impl QueryPlan {
             };
         }
 
-        query_types
-            .iter()
-            .position(|t| *t == QueryType::A)
-            .map_or_else(
-                || {
-                    let mut iter = query_types.iter();
-                    let primary = iter.next().copied().unwrap_or(QueryType::A);
-                    let follow_ups = iter.copied().collect();
-                    Self {
-                        primary,
-                        follow_ups,
-                        gate_followups_on_primary_hit: false,
+        unique.iter().position(|t| *t == QueryType::A).map_or_else(
+            || {
+                let mut iter = unique.iter().copied();
+                let primary = iter.next().unwrap_or(QueryType::A);
+                let follow_ups: Vec<QueryType> = iter.collect();
+                let has_follow_ups = !follow_ups.is_empty();
+                Self {
+                    primary,
+                    follow_ups,
+                    gate_followups_on_primary_hit: has_follow_ups,
+                }
+            },
+            |pos| {
+                let mut follow_ups = Vec::with_capacity(unique.len().saturating_sub(1));
+                for (idx, query_type) in unique.iter().copied().enumerate() {
+                    if idx != pos {
+                        follow_ups.push(query_type);
                     }
-                },
-                |pos| {
-                    let mut follow_ups = Vec::new();
-                    for (idx, query_type) in query_types.iter().enumerate() {
-                        if idx != pos {
-                            follow_ups.push(*query_type);
-                        }
-                    }
-                    Self {
-                        primary: QueryType::A,
-                        follow_ups,
-                        gate_followups_on_primary_hit: true,
-                    }
-                },
-            )
+                }
+                let has_follow_ups = !follow_ups.is_empty();
+                Self {
+                    primary: QueryType::A,
+                    follow_ups,
+                    gate_followups_on_primary_hit: has_follow_ups,
+                }
+            },
+        )
+    }
+}
+
+fn update_failure(existing: &mut Option<QueryFailure>, candidate: QueryFailure) {
+    let should_replace = match existing.as_ref() {
+        None => true,
+        Some(prev) => {
+            matches!(prev.error, DnsError::NoRecordsFound)
+                && !matches!(candidate.error, DnsError::NoRecordsFound)
+        }
+    };
+    if should_replace {
+        *existing = Some(candidate);
     }
 }
 
@@ -166,9 +185,7 @@ impl LookupContext {
                     aggregated.extend(packet.answers);
                 }
                 Err(failure) => {
-                    if first_failure.is_none() {
-                        first_failure = Some(failure);
-                    }
+                    update_failure(&mut first_failure, failure);
                 }
             }
         }
@@ -190,6 +207,45 @@ impl LookupContext {
         }
     }
 
+    fn select_resolver_for_attempt(
+        &self,
+        attempt: usize,
+        tried_stack: &mut [SocketAddr; 4],
+        tried_count: &mut usize,
+        tried_heap: &mut Option<Vec<SocketAddr>>,
+    ) -> SocketAddr {
+        let resolver = if attempt == 0 {
+            self.resolver_pool
+                .select()
+                .unwrap_or(resolver_selector::DEFAULT_RESOLVER)
+        } else {
+            let excluded = tried_heap
+                .as_ref()
+                .map_or_else(|| &tried_stack[..*tried_count], Vec::as_slice);
+            self.resolver_pool
+                .select_excluding(excluded)
+                .unwrap_or_else(|| {
+                    self.resolver_pool
+                        .select()
+                        .unwrap_or(resolver_selector::DEFAULT_RESOLVER)
+                })
+        };
+
+        if *tried_count < tried_stack.len() && tried_heap.is_none() {
+            tried_stack[*tried_count] = resolver;
+            *tried_count += 1;
+        } else {
+            let heap = tried_heap.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(self.max_retries + 1);
+                v.extend_from_slice(&tried_stack[..*tried_count]);
+                v
+            });
+            heap.push(resolver);
+        }
+
+        resolver
+    }
+
     async fn perform_query(
         &self,
         fqdn: &str,
@@ -201,34 +257,12 @@ impl LookupContext {
         let mut last_failure = None;
 
         for attempt in 0..=self.max_retries {
-            let resolver = if attempt == 0 {
-                self.resolver_pool
-                    .select()
-                    .unwrap_or(resolver_selector::DEFAULT_RESOLVER)
-            } else {
-                let excluded = tried_heap
-                    .as_ref()
-                    .map_or_else(|| &tried_stack[..tried_count], Vec::as_slice);
-                self.resolver_pool
-                    .select_excluding(excluded)
-                    .unwrap_or_else(|| {
-                        self.resolver_pool
-                            .select()
-                            .unwrap_or(resolver_selector::DEFAULT_RESOLVER)
-                    })
-            };
-
-            if tried_count < tried_stack.len() && tried_heap.is_none() {
-                tried_stack[tried_count] = resolver;
-                tried_count += 1;
-            } else {
-                let heap = tried_heap.get_or_insert_with(|| {
-                    let mut v = Vec::with_capacity(self.max_retries + 1);
-                    v.extend_from_slice(&tried_stack[..tried_count]);
-                    v
-                });
-                heap.push(resolver);
-            }
+            let resolver = self.select_resolver_for_attempt(
+                attempt,
+                &mut tried_stack,
+                &mut tried_count,
+                &mut tried_heap,
+            );
 
             // Item 5: Per-resolver in-flight caps (bounded concurrency, avoids bursts and drops)
             let permit = self.resolver_pool.acquire_permit(resolver).await;
@@ -288,6 +322,10 @@ impl LookupContext {
 
                     if is_resolver_failure {
                         self.resolver_pool.record_failure(resolver);
+                    } else {
+                        // Valid DNS negative replies (NXDOMAIN / NoRecordsFound) prove resolver health and RTT.
+                        self.resolver_pool
+                            .record_success_with_latency(resolver, latency);
                     }
 
                     if let Some(delay) = &self.delay {
@@ -686,5 +724,126 @@ mod tests {
         // Verify public printer wrappers honor quiet mode as a no-op.
         print_query_result(&quiet_args, "sub", Some("example.com"), resolver, None);
         print_query_error(&quiet_args, "sub", Some("example.com"), resolver, &nx, true);
+    }
+
+    #[test]
+    fn test_query_plan_deduplicates_and_gates_without_a() {
+        let dedup_plan = QueryPlan::new(&[QueryType::A, QueryType::A, QueryType::AAAA]);
+        assert_eq!(dedup_plan.primary, QueryType::A);
+        assert_eq!(dedup_plan.follow_ups, vec![QueryType::AAAA]);
+        assert!(dedup_plan.gate_followups_on_primary_hit);
+
+        let no_a_plan = QueryPlan::new(&[QueryType::AAAA, QueryType::TXT, QueryType::AAAA]);
+        assert_eq!(no_a_plan.primary, QueryType::AAAA);
+        assert_eq!(no_a_plan.follow_ups, vec![QueryType::TXT]);
+        assert!(no_a_plan.gate_followups_on_primary_hit);
+
+        let single_plan = QueryPlan::new(&[QueryType::A, QueryType::A]);
+        assert!(!single_plan.gate_followups_on_primary_hit);
+    }
+
+    #[tokio::test]
+    async fn test_perform_query_updates_ewma_latency_on_nxdomain() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((len, src)) = socket.recv_from(&mut buf).await
+                && let Ok(mut req_pb) = PacketBuffer::from_slice(&buf[..len])
+                && let Ok(req) = DnsPacket::from_buffer(&mut req_pb)
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let mut resp = DnsPacket::new();
+                resp.header.id = req.header.id;
+                resp.header.response = true;
+                resp.header.rescode = ResultCode::NXDOMAIN;
+                resp.questions = req.questions;
+                let mut pb = PacketBuffer::new();
+                if resp.write(&mut pb).is_ok() {
+                    let _ = socket.send_to(pb.get_buffer_to_pos(), src).await;
+                }
+            }
+        });
+
+        let resolver_pool = Arc::new(ResolverPool::new(vec![addr], false));
+        assert_eq!(resolver_pool.rto(addr), Duration::from_millis(800));
+
+        let pool = AsyncResolver::new(Some(1)).await.unwrap();
+        let ctx = LookupContext::new(
+            pool,
+            resolver_pool.clone(),
+            TransportProtocol::UDP,
+            None,
+            QueryPlan::new(&[QueryType::A]),
+            true,
+        )
+        .with_retries(0);
+
+        let res = ctx.execute_query("missing.test", QueryType::A).await;
+        server_task.abort();
+
+        assert!(matches!(
+            res,
+            Err(QueryFailure {
+                error: DnsError::NonExistentDomain,
+                ..
+            })
+        ));
+        assert!(resolver_pool.rto(addr) < Duration::from_millis(800));
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_preserves_followup_timeout_over_no_records() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = socket.recv_from(&mut buf).await {
+                let Ok(mut req_pb) = PacketBuffer::from_slice(&buf[..len]) else {
+                    continue;
+                };
+                let Ok(req) = DnsPacket::from_buffer(&mut req_pb) else {
+                    continue;
+                };
+                let Some(q) = req.questions.first() else {
+                    continue;
+                };
+                if q.qtype == QueryType::A {
+                    let mut resp = DnsPacket::new();
+                    resp.header.id = req.header.id;
+                    resp.header.response = true;
+                    resp.header.rescode = ResultCode::NOERROR;
+                    resp.questions.push(q.clone());
+                    let mut pb = PacketBuffer::new();
+                    if resp.write(&mut pb).is_ok() {
+                        let _ = socket.send_to(pb.get_buffer_to_pos(), src).await;
+                    }
+                }
+            }
+        });
+
+        let resolver_pool = Arc::new(ResolverPool::new(vec![addr], false));
+        resolver_pool.record_success_with_latency(addr, Duration::from_millis(20));
+        let pool = AsyncResolver::new(Some(1)).await.unwrap();
+        let ctx = LookupContext::new(
+            pool,
+            resolver_pool,
+            TransportProtocol::UDP,
+            None,
+            QueryPlan::new(&[QueryType::A, QueryType::AAAA]),
+            true,
+        )
+        .with_retries(0);
+
+        let res = ctx.execute_plan("nodata-then-timeout.test", None).await;
+        server_task.abort();
+
+        assert!(matches!(
+            res,
+            Err(QueryFailure {
+                error: DnsError::Timeout(_),
+                ..
+            })
+        ));
     }
 }
