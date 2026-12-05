@@ -559,18 +559,18 @@ impl DnsPacket {
             .read(buffer)
             .map_err(|_| DnsError::ProtocolData("Failed to read DNS header".to_owned()))?;
 
-        // Fast-path: On NXDOMAIN (and other non-NOERROR responses), skip parsing questions,
-        // answers, authorities (e.g. SOA records), and resources that are immediately dropped.
-        if result.header.rescode != ResultCode::NOERROR {
-            return Ok(result);
-        }
-
         for _ in 0..result.header.questions {
             let mut question = DnsQuestion::new(String::new(), QueryType::ANY);
             question
                 .read(buffer)
                 .map_err(|_| DnsError::ProtocolData("Failed to read DNS question".to_owned()))?;
             result.questions.push(question);
+        }
+
+        // Fast-path: On non-NOERROR responses (e.g. NXDOMAIN), skip parsing answers,
+        // authorities (e.g. SOA records), and resources after validating questions.
+        if result.header.rescode != ResultCode::NOERROR {
+            return Ok(result);
         }
 
         for _ in 0..result.header.answers {
@@ -786,9 +786,26 @@ mod tests {
 
         assert_eq!(read_packet.header.id, 5678);
         assert_eq!(read_packet.header.rescode, ResultCode::NXDOMAIN);
-        // Fast path should have skipped parsing questions and authorities
-        assert!(read_packet.questions.is_empty());
+        // Fast path should keep questions for RFC 5452 validation while skipping authorities
+        assert_eq!(read_packet.questions.len(), 1);
+        assert_eq!(read_packet.questions[0].name, "nxdomain.example.com");
+        assert!(read_packet.answers.is_empty());
         assert!(read_packet.authorities.is_empty());
+    }
+
+    #[test]
+    fn test_dns_packet_nxdomain_truncated_question_rejected() {
+        let mut buffer = PacketBuffer::new();
+        let mut header = DnsHeader::new();
+        header.id = 9001;
+        header.response = true;
+        header.rescode = ResultCode::NXDOMAIN;
+        header.questions = 1;
+        header.write(&mut buffer).unwrap();
+
+        buffer.set_pos(0).unwrap();
+        let parsed = DnsPacket::from_buffer(&mut buffer);
+        assert!(matches!(parsed, Err(DnsError::ProtocolData(_))));
     }
 
     #[test]

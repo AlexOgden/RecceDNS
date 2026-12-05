@@ -14,7 +14,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     sync::{Semaphore, broadcast, oneshot},
-    time::timeout,
+    time::{Instant, timeout_at},
 };
 
 use crate::{io::packet_buffer::PacketBuffer, log_error, network::types::TransportProtocol};
@@ -27,26 +27,33 @@ use super::{
 // Type aliases for clarity (UDP specific)
 type PendingQueryResult = Result<PacketBuffer, DnsError>;
 type QueryResultSender = oneshot::Sender<PendingQueryResult>;
-type PendingQueryEntry = (SocketAddr, QueryResultSender);
 type PendingQueryMap = DashMap<u16, PendingQueryEntry>;
+
+struct PendingQueryEntry {
+    expected_addr: SocketAddr,
+    token: u64,
+    sender: QueryResultSender,
+}
 
 // Constants for default settings
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1500); // Default request timeout (UDP/TCP)
 const UDP_BUFFER_SIZE: usize = 512; // Standard DNS UDP buffer size for receiving
-const TCP_BUFFER_SIZE: usize = 65535; // Max DNS TCP message size
+const MAX_FATAL_UDP_RECV_ERRORS: u32 = 5;
 pub const MAX_TCP_CONNECTIONS_PER_RESOLVER: usize = 4;
 
 /// RAII guard that automatically cleans up pending UDP queries if dropped before completion.
 struct PendingQueryGuard<'a> {
     query_id: u16,
+    token: u64,
     pending_queries: &'a PendingQueryMap,
     active: bool,
 }
 
 impl<'a> PendingQueryGuard<'a> {
-    const fn new(query_id: u16, pending_queries: &'a PendingQueryMap) -> Self {
+    const fn new(query_id: u16, token: u64, pending_queries: &'a PendingQueryMap) -> Self {
         Self {
             query_id,
+            token,
             pending_queries,
             active: true,
         }
@@ -60,7 +67,9 @@ impl<'a> PendingQueryGuard<'a> {
 impl Drop for PendingQueryGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.pending_queries.remove(&self.query_id);
+            let _ = self
+                .pending_queries
+                .remove_if(&self.query_id, |_, entry| entry.token == self.token);
         }
     }
 }
@@ -69,6 +78,7 @@ impl Drop for PendingQueryGuard<'_> {
 struct UdpSocketEntry {
     socket: Arc<UdpSocket>,
     pending_queries: Arc<PendingQueryMap>,
+    next_query_token: atomic::AtomicU64,
 }
 
 impl UdpSocketEntry {
@@ -88,6 +98,7 @@ impl UdpSocketEntry {
         Ok(Self {
             socket,
             pending_queries,
+            next_query_token: atomic::AtomicU64::new(1),
         })
     }
 
@@ -95,13 +106,18 @@ impl UdpSocketEntry {
         &self,
         expected_addr: SocketAddr,
         tx: QueryResultSender,
-    ) -> Result<u16, DnsError> {
+    ) -> Result<(u16, u64), DnsError> {
         let start = rand::random::<u16>();
+        let token = self.next_query_token.fetch_add(1, Ordering::Relaxed);
         for offset in 0..=u16::MAX {
             let id = start.wrapping_add(offset);
             if let dashmap::Entry::Vacant(vacant) = self.pending_queries.entry(id) {
-                vacant.insert((expected_addr, tx));
-                return Ok(id);
+                vacant.insert(PendingQueryEntry {
+                    expected_addr,
+                    token,
+                    sender: tx,
+                });
+                return Ok((id, token));
             }
         }
         Err(DnsError::Internal(
@@ -154,16 +170,30 @@ fn spawn_udp_receiver(
 
     tokio::spawn(async move {
         let mut recv_buffer = [0u8; UDP_BUFFER_SIZE];
+        let mut consecutive_fatal_errors = 0u32;
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown_rx.recv() => { break; }
                 result = socket.recv_from(&mut recv_buffer) => {
                     match result {
-                        Ok((len, src_addr)) => dispatch_udp_response(&recv_buffer[..len], src_addr, &pending_queries, &addr_str),
+                        Ok((len, src_addr)) => {
+                            consecutive_fatal_errors = 0;
+                            dispatch_udp_response(&recv_buffer[..len], src_addr, &pending_queries, &addr_str);
+                        }
                         Err(e) => {
                             if !is_transient_udp_recv_error(&e) {
+                                consecutive_fatal_errors = consecutive_fatal_errors.saturating_add(1);
                                 log_error!(format!("ERROR: UDP Recv: {e}"));
+                                if consecutive_fatal_errors >= MAX_FATAL_UDP_RECV_ERRORS {
+                                    pending_queries.clear();
+                                    break;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = shutdown_rx.recv() => { break; }
+                                    () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                                }
                             }
                         }
                     }
@@ -179,14 +209,15 @@ fn dispatch_udp_response(
     pending_queries: &PendingQueryMap,
     addr_str: &str,
 ) {
-    if raw_data.len() < 2 {
+    // Require a complete 12-byte DNS header with QR=1 (response) before consuming a pending slot.
+    if raw_data.len() < 12 || (raw_data[2] & 0x80) == 0 {
         return;
     }
 
     let query_id = u16::from_be_bytes([raw_data[0], raw_data[1]]);
-    let Some((_, (_, sender))) = pending_queries.remove_if(&query_id, |_, (expected_addr, _)| {
-        *expected_addr == src_addr
-    }) else {
+    let Some((_, entry)) =
+        pending_queries.remove_if(&query_id, |_, entry| entry.expected_addr == src_addr)
+    else {
         return;
     };
 
@@ -195,13 +226,13 @@ fn dispatch_udp_response(
         log_error!(format!(
             "Failed UDP set_data (ID: {query_id}) on {addr_str}"
         ));
-        let _ = sender.send(Err(DnsError::Internal(
+        let _ = entry.sender.send(Err(DnsError::Internal(
             "UDP Buffer handling error".to_string(),
         )));
         return;
     }
 
-    let _ = sender.send(Ok(packet_buffer));
+    let _ = entry.sender.send(Ok(packet_buffer));
 }
 
 fn parse_dns_packet(data: &[u8]) -> Result<DnsPacket, DnsError> {
@@ -227,25 +258,34 @@ fn expected_query_name(domain: &str, query_type: QueryType) -> Cow<'_, str> {
     format_query_domain(clean_domain, query_type)
 }
 
+#[cfg(test)]
 fn serialize_query(
     query_id: u16,
     domain: &str,
     query_type: QueryType,
     recursion: bool,
 ) -> Result<PacketBuffer, DnsError> {
-    if domain.is_empty() {
+    let qname = expected_query_name(domain, query_type);
+    serialize_query_for_qname(query_id, &qname, query_type, recursion)
+}
+
+fn serialize_query_for_qname(
+    query_id: u16,
+    qname: &str,
+    query_type: QueryType,
+    recursion: bool,
+) -> Result<PacketBuffer, DnsError> {
+    if qname.is_empty() {
         return Err(DnsError::InvalidData(
             "Domain name cannot be empty".to_owned(),
         ));
     }
 
-    if domain.len() > 253 {
+    if qname.len() > 253 {
         return Err(DnsError::InvalidData(format!(
-            "Domain name exceeds maximum length of 253 characters: {domain}"
+            "Domain name exceeds maximum length of 253 characters: {qname}"
         )));
     }
-
-    let formatted_domain = expected_query_name(domain, query_type);
 
     let mut buffer = PacketBuffer::new();
     buffer
@@ -274,7 +314,7 @@ fn serialize_query(
         .map_err(|e| DnsError::Internal(format!("Failed to write additional count: {e}")))?;
 
     buffer
-        .write_qname(&formatted_domain)
+        .write_qname(qname)
         .map_err(|e| DnsError::InvalidData(format!("Failed to encode QNAME: {e}")))?;
 
     buffer
@@ -289,7 +329,7 @@ fn serialize_query(
 }
 
 async fn io_timeout<F, T>(
-    duration: Duration,
+    deadline: Instant,
     target: SocketAddr,
     action_name: &str,
     future: F,
@@ -297,7 +337,7 @@ async fn io_timeout<F, T>(
 where
     F: Future<Output = std::io::Result<T>>,
 {
-    match timeout(duration, future).await {
+    match timeout_at(deadline, future).await {
         Ok(Ok(val)) => Ok(val),
         Ok(Err(e)) => Err(DnsError::Network(format!(
             "Failed to {action_name} {target}: {e}"
@@ -320,7 +360,7 @@ impl TcpExchangeError {
 }
 
 async fn io_timeout_stale<F, T>(
-    duration: Duration,
+    deadline: Instant,
     target: SocketAddr,
     action_name: &str,
     future: F,
@@ -328,7 +368,7 @@ async fn io_timeout_stale<F, T>(
 where
     F: Future<Output = std::io::Result<T>>,
 {
-    match timeout(duration, future).await {
+    match timeout_at(deadline, future).await {
         Ok(Ok(val)) => Ok(val),
         Ok(Err(e)) => Err(TcpExchangeError::StaleConnection(DnsError::Network(
             format!("Failed to {action_name} {target}: {e}"),
@@ -349,10 +389,10 @@ fn is_tcp_stream_usable(stream: &TcpStream) -> bool {
 
 async fn connect_tcp_stream(
     dns_resolver: SocketAddr,
-    timeout_duration: Duration,
+    deadline: Instant,
 ) -> Result<TcpStream, DnsError> {
     let stream = io_timeout(
-        timeout_duration,
+        deadline,
         dns_resolver,
         "connect to",
         TcpStream::connect(dns_resolver),
@@ -408,6 +448,9 @@ struct ResolverInner {
 
 impl Drop for ResolverInner {
     fn drop(&mut self) {
+        for entry in &self.udp_entries {
+            entry.pending_queries.clear();
+        }
         self.tcp_pools.clear();
         let _ = self.shutdown_tx.send(());
     }
@@ -479,10 +522,14 @@ impl AsyncResolver {
                     question.name, question.qtype
                 )));
             }
-        } else if response.header.rescode == ResultCode::NOERROR {
-            return Err(DnsError::ProtocolData(
-                "DNS: NOERROR response missing question section".to_string(),
-            ));
+        } else if !matches!(
+            response.header.rescode,
+            ResultCode::FORMERR | ResultCode::NOTIMP
+        ) {
+            return Err(DnsError::ProtocolData(format!(
+                "DNS: {:?} response missing question section",
+                response.header.rescode
+            )));
         }
 
         Ok(())
@@ -548,11 +595,8 @@ impl AsyncResolver {
         recursion: bool,
         timeout_duration: Duration,
     ) -> Result<DnsPacket, DnsError> {
-        if self.inner.udp_entries.is_empty() {
-            return Err(DnsError::Internal(
-                "Cannot resolve UDP, pool size is 0".to_string(),
-            ));
-        }
+        let deadline = Instant::now() + timeout_duration;
+        let expected_qname = expected_query_name(domain, *query_type);
 
         let socket_index = self
             .inner
@@ -562,11 +606,11 @@ impl AsyncResolver {
         let entry = &self.inner.udp_entries[socket_index];
 
         let (tx, rx) = oneshot::channel::<PendingQueryResult>();
-        let query_id = entry.allocate_query_id(dns_resolver, tx)?;
-        let mut guard = PendingQueryGuard::new(query_id, &entry.pending_queries);
+        let (query_id, token) = entry.allocate_query_id(dns_resolver, tx)?;
+        let mut guard = PendingQueryGuard::new(query_id, token, &entry.pending_queries);
 
-        let request_buffer = serialize_query(query_id, domain, *query_type, recursion)?;
-        let expected_qname = expected_query_name(domain, *query_type);
+        let request_buffer =
+            serialize_query_for_qname(query_id, &expected_qname, *query_type, recursion)?;
 
         entry
             .socket
@@ -575,8 +619,9 @@ impl AsyncResolver {
             .map_err(|e| {
                 DnsError::Network(format!("UDP: Failed to send query to {dns_resolver}: {e}"))
             })?;
+        drop(request_buffer);
 
-        let mut response_buffer = match timeout(timeout_duration, rx).await {
+        let mut response_buffer = match timeout_at(deadline, rx).await {
             Ok(Ok(result)) => {
                 guard.defuse();
                 result?
@@ -589,8 +634,22 @@ impl AsyncResolver {
             Err(_) => return Err(DnsError::Timeout(dns_resolver.to_string())),
         };
 
-        let response = DnsPacket::from_buffer(&mut response_buffer)
-            .map_err(|e| DnsError::ProtocolData(e.to_string()))?;
+        // Check TC=1 (bit 1 of header byte 2) before full packet parsing so truncated RRs
+        // trigger a transparent TCP retry instead of failing mid-record parse.
+        if response_buffer
+            .get_byte(2)
+            .is_ok_and(|flags| (flags & 0x02) != 0)
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DnsError::Timeout(dns_resolver.to_string()));
+            }
+            return self
+                .resolve_tcp(dns_resolver, domain, query_type, recursion, remaining)
+                .await;
+        }
+
+        let response = DnsPacket::from_buffer(&mut response_buffer)?;
 
         Self::validate_response(&response, query_id, &expected_qname, *query_type)?;
         Self::process_dns_result(response)
@@ -604,9 +663,11 @@ impl AsyncResolver {
         recursion: bool,
         timeout_duration: Duration,
     ) -> Result<DnsPacket, DnsError> {
-        let query_id = rand::random::<u16>();
-        let request_buffer = serialize_query(query_id, domain, *query_type, recursion)?;
+        let deadline = Instant::now() + timeout_duration;
         let expected_qname = expected_query_name(domain, *query_type);
+        let query_id = rand::random::<u16>();
+        let request_buffer =
+            serialize_query_for_qname(query_id, &expected_qname, *query_type, recursion)?;
 
         let endpoint_pool = self
             .inner
@@ -615,10 +676,9 @@ impl AsyncResolver {
             .or_insert_with(|| Arc::new(TcpEndpointPool::new()))
             .value()
             .clone();
-        let _permit = endpoint_pool
-            .semaphore
-            .acquire()
+        let _permit = timeout_at(deadline, endpoint_pool.semaphore.acquire())
             .await
+            .map_err(|_| DnsError::Timeout(dns_resolver.to_string()))?
             .map_err(|_| DnsError::Internal("TCP connection pool closed".to_string()))?;
 
         if let Some(mut reused_stream) = endpoint_pool.pop_usable() {
@@ -629,7 +689,7 @@ impl AsyncResolver {
                 &expected_qname,
                 *query_type,
                 &request_buffer,
-                timeout_duration,
+                deadline,
             )
             .await
             {
@@ -650,7 +710,7 @@ impl AsyncResolver {
             }
         }
 
-        let mut fresh_stream = connect_tcp_stream(dns_resolver, timeout_duration).await?;
+        let mut fresh_stream = connect_tcp_stream(dns_resolver, deadline).await?;
         let result = Self::exchange_tcp(
             &mut fresh_stream,
             dns_resolver,
@@ -658,7 +718,7 @@ impl AsyncResolver {
             &expected_qname,
             *query_type,
             &request_buffer,
-            timeout_duration,
+            deadline,
         )
         .await
         .map_err(TcpExchangeError::into_dns_error);
@@ -681,7 +741,7 @@ impl AsyncResolver {
         expected_qname: &str,
         expected_qtype: QueryType,
         request_buffer: &PacketBuffer,
-        timeout_duration: Duration,
+        deadline: Instant,
     ) -> Result<DnsPacket, TcpExchangeError> {
         let request_bytes = request_buffer.get_buffer_to_pos();
 
@@ -707,7 +767,7 @@ impl AsyncResolver {
         framed_request[2..total_len].copy_from_slice(request_bytes);
 
         io_timeout_stale(
-            timeout_duration,
+            deadline,
             dns_resolver,
             "write request to",
             stream.write_all(&framed_request[..total_len]),
@@ -716,7 +776,7 @@ impl AsyncResolver {
 
         let mut response_len_buf = [0u8; 2];
         io_timeout_stale(
-            timeout_duration,
+            deadline,
             dns_resolver,
             "read response length from",
             stream.read_exact(&mut response_len_buf),
@@ -729,15 +789,10 @@ impl AsyncResolver {
                 "TCP: Received zero length response".to_string(),
             )));
         }
-        if response_len > TCP_BUFFER_SIZE {
-            return Err(TcpExchangeError::Other(DnsError::InvalidData(format!(
-                "TCP: Response length too large: {response_len} bytes (max: {TCP_BUFFER_SIZE})"
-            ))));
-        }
 
         let mut response_body = vec![0u8; response_len];
         io_timeout(
-            timeout_duration,
+            deadline,
             dns_resolver,
             "read response from",
             stream.read_exact(&mut response_body),
@@ -781,6 +836,9 @@ impl AsyncResolver {
     }
 
     pub fn shutdown(&self) {
+        for entry in &self.inner.udp_entries {
+            entry.pending_queries.clear();
+        }
         self.inner.tcp_pools.clear();
         let _ = self.inner.shutdown_tx.send(());
     }
@@ -814,6 +872,7 @@ mod tests {
         let entry = UdpSocketEntry {
             socket: Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap()),
             pending_queries: Arc::new(DashMap::new()),
+            next_query_token: atomic::AtomicU64::new(1),
         };
 
         // Allocate 100 query IDs concurrently
@@ -825,7 +884,7 @@ mod tests {
             let entry_clone = entry_arc.clone();
             handles.push(tokio::spawn(async move {
                 let (tx, _rx) = oneshot::channel();
-                entry_clone.allocate_query_id(target, tx).unwrap()
+                entry_clone.allocate_query_id(target, tx).unwrap().0
             }));
         }
 
@@ -1274,12 +1333,10 @@ mod tests {
         let mock_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let mock_addr = mock_socket.local_addr().unwrap();
 
-        // First query: server sends QR=0 (query flag instead of response)
-        // Second query: server sends wrong question name on NOERROR
         let server_socket = Arc::clone(&mock_socket);
         let server_task = tokio::spawn(async move {
             let mut buf = [0u8; 512];
-            for attempt in 0..2 {
+            for attempt in 0..3 {
                 let Ok((len, src)) = server_socket.recv_from(&mut buf).await else {
                     break;
                 };
@@ -1287,36 +1344,60 @@ mod tests {
                     continue;
                 }
                 let id = u16::from_be_bytes([buf[0], buf[1]]);
-                let mut response = DnsPacket::new();
-                response.header.id = id;
-                response.header.rescode = ResultCode::NOERROR;
+                let mut bad = DnsPacket::new();
+                bad.header.id = id;
                 if attempt == 0 {
-                    response.header.response = false; // Invalid QR=0
-                    response
-                        .questions
+                    // Send reflected QR=0 packet first; dispatcher must ignore it and accept the real reply.
+                    bad.header.response = false;
+                    bad.questions
                         .push(DnsQuestion::new("check.test".to_string(), QueryType::A));
-                } else {
-                    response.header.response = true;
-                    response
-                        .questions
-                        .push(DnsQuestion::new("wrong.test".to_string(), QueryType::A));
-                    response.answers.push(ResourceRecord {
-                        name: "wrong.test".to_string(),
+                    let mut bad_pb = PacketBuffer::new();
+                    if bad.write(&mut bad_pb).is_ok() {
+                        let _ = server_socket.send_to(bad_pb.get_buffer_to_pos(), src).await;
+                    }
+                    let mut ok = DnsPacket::new();
+                    ok.header.id = id;
+                    ok.header.response = true;
+                    ok.header.rescode = ResultCode::NOERROR;
+                    ok.questions
+                        .push(DnsQuestion::new("check.test".to_string(), QueryType::A));
+                    ok.answers.push(ResourceRecord {
+                        name: "check.test".to_string(),
                         class: 1,
-                        ttl: 300,
+                        ttl: 60,
                         data: RData::A(Ipv4Addr::new(1, 2, 3, 4)),
                     });
-                }
-                let mut pb = PacketBuffer::new();
-                if response.write(&mut pb).is_ok() {
-                    let _ = server_socket.send_to(pb.get_buffer_to_pos(), src).await;
+                    let mut ok_pb = PacketBuffer::new();
+                    if ok.write(&mut ok_pb).is_ok() {
+                        let _ = server_socket.send_to(ok_pb.get_buffer_to_pos(), src).await;
+                    }
+                } else {
+                    bad.header.response = true;
+                    bad.header.rescode = if attempt == 1 {
+                        ResultCode::NOERROR
+                    } else {
+                        ResultCode::NXDOMAIN
+                    };
+                    bad.questions
+                        .push(DnsQuestion::new("wrong.test".to_string(), QueryType::A));
+                    let mut pb = PacketBuffer::new();
+                    if bad.write(&mut pb).is_ok() {
+                        let _ = server_socket.send_to(pb.get_buffer_to_pos(), src).await;
+                    }
                 }
             }
         });
 
+        // Direct validation must also reject QR=0.
+        let mut qr_zero = DnsPacket::new();
+        qr_zero.header.id = 7;
+        assert!(matches!(
+            AsyncResolver::validate_response(&qr_zero, 7, "check.test", QueryType::A),
+            Err(DnsError::ProtocolData(_))
+        ));
+
         let resolver = AsyncResolver::new(Some(1)).await.unwrap();
-
-        let qr_zero_res = resolver
+        let valid_after_qr_zero = resolver
             .resolve_with_timeout(
                 mock_addr,
                 "check.test",
@@ -1326,19 +1407,21 @@ mod tests {
                 Duration::from_millis(500),
             )
             .await;
-        assert!(matches!(qr_zero_res, Err(DnsError::ProtocolData(_))));
+        assert!(valid_after_qr_zero.is_ok());
 
-        let mismatch_res = resolver
-            .resolve_with_timeout(
-                mock_addr,
-                "check.test",
-                &QueryType::A,
-                &TransportProtocol::UDP,
-                true,
-                Duration::from_millis(500),
-            )
-            .await;
-        assert!(matches!(mismatch_res, Err(DnsError::ProtocolData(_))));
+        for _ in 0..2 {
+            let mismatch_res = resolver
+                .resolve_with_timeout(
+                    mock_addr,
+                    "check.test",
+                    &QueryType::A,
+                    &TransportProtocol::UDP,
+                    true,
+                    Duration::from_millis(500),
+                )
+                .await;
+            assert!(matches!(mismatch_res, Err(DnsError::ProtocolData(_))));
+        }
 
         server_task.abort();
     }
@@ -1642,5 +1725,169 @@ mod tests {
 
         server_task.abort();
         assert!(peak.load(Ordering::SeqCst) <= MAX_TCP_CONNECTIONS_PER_RESOLVER);
+    }
+
+    #[test]
+    fn test_pending_query_guard_aba_does_not_evict_reused_id() {
+        let pending: PendingQueryMap = DashMap::new();
+        let addr: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let (tx1, _rx1) = oneshot::channel();
+        pending.insert(
+            42,
+            PendingQueryEntry {
+                expected_addr: addr,
+                token: 1,
+                sender: tx1,
+            },
+        );
+        let guard1 = PendingQueryGuard::new(42, 1, &pending);
+
+        // Simulate dispatch removing slot 42 before guard1 drops, then a new task reusing ID 42.
+        let _ = pending.remove(&42);
+        let (tx2, _rx2) = oneshot::channel();
+        pending.insert(
+            42,
+            PendingQueryEntry {
+                expected_addr: addr,
+                token: 2,
+                sender: tx2,
+            },
+        );
+
+        drop(guard1);
+        let retained = pending.get(&42).expect("token 2 must remain intact");
+        assert_eq!(retained.token, 2);
+    }
+
+    async fn bind_dual_transport_mock() -> (tokio::net::TcpListener, UdpSocket, SocketAddr) {
+        for _ in 0..10 {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            if let Ok(udp) = UdpSocket::bind(addr).await {
+                return (tcp, udp, addr);
+            }
+        }
+        panic!("Failed to bind UDP+TCP on same ephemeral loopback port");
+    }
+
+    #[tokio::test]
+    async fn test_udp_truncation_falls_back_to_tcp() {
+        let (tcp_listener, udp_socket, addr) = bind_dual_transport_mock().await;
+
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((len, src)) = udp_socket.recv_from(&mut buf).await
+                && len >= 12
+            {
+                let mut tc_resp = DnsPacket::new();
+                tc_resp.header.id = u16::from_be_bytes([buf[0], buf[1]]);
+                tc_resp.header.response = true;
+                tc_resp.header.truncated_message = true;
+                tc_resp.header.rescode = ResultCode::NOERROR;
+                tc_resp
+                    .questions
+                    .push(DnsQuestion::new("trunc.test".to_string(), QueryType::A));
+                let mut pb = PacketBuffer::new();
+                if tc_resp.write(&mut pb).is_ok() {
+                    let _ = udp_socket.send_to(pb.get_buffer_to_pos(), src).await;
+                }
+            }
+        });
+
+        let tcp_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = tcp_listener.accept().await {
+                handle_single_query_tcp_client(stream, None).await;
+            }
+        });
+
+        let resolver = AsyncResolver::new(Some(1)).await.unwrap();
+        let res = resolver
+            .resolve_with_timeout(
+                addr,
+                "trunc.test",
+                &QueryType::A,
+                &TransportProtocol::UDP,
+                true,
+                Duration::from_millis(500),
+            )
+            .await;
+
+        udp_task.abort();
+        tcp_task.abort();
+
+        let packet = res.expect("TC=1 UDP reply should fall back to TCP");
+        assert_eq!(packet.answers.len(), 1);
+        assert_eq!(packet.answers[0].data, RData::A(Ipv4Addr::new(5, 6, 7, 8)));
+    }
+
+    #[tokio::test]
+    async fn test_tcp_deadline_bounds_semaphore_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let held_srv = Arc::clone(&held);
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                held_srv.lock().await.push(stream);
+            }
+        });
+
+        let resolver = AsyncResolver::new(Some(1)).await.unwrap();
+        let start = std::time::Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..(MAX_TCP_CONNECTIONS_PER_RESOLVER + 2) {
+            let res_clone = resolver.clone();
+            handles.push(tokio::spawn(async move {
+                res_clone
+                    .resolve_with_timeout(
+                        addr,
+                        "blackhole.test",
+                        &QueryType::A,
+                        &TransportProtocol::TCP,
+                        true,
+                        Duration::from_millis(120),
+                    )
+                    .await
+            }));
+        }
+
+        for h in handles {
+            let out = h.await.unwrap();
+            assert!(matches!(out, Err(DnsError::Timeout(_))));
+        }
+
+        let elapsed = start.elapsed();
+        server_task.abort();
+        assert!(elapsed < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_unblocks_inflight_udp_immediately() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let resolver = AsyncResolver::new(Some(1)).await.unwrap();
+
+        let res_clone = resolver.clone();
+        let query_handle = tokio::spawn(async move {
+            res_clone
+                .resolve_with_timeout(
+                    addr,
+                    "shutdown.test",
+                    &QueryType::A,
+                    &TransportProtocol::UDP,
+                    true,
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let start = std::time::Instant::now();
+        resolver.shutdown();
+        let result = query_handle.await.unwrap();
+
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_millis(250));
     }
 }
