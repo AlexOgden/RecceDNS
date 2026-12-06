@@ -131,7 +131,7 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
     }
 
     if let (Some(output), Some(file)) = (results_output, &cmd_args.json) {
-        output.write_to_file_async(file).await?;
+        output.write_to_file_async(file, cmd_args.quiet).await?;
     }
 
     Ok(())

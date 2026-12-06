@@ -8,6 +8,7 @@ use super::validation::{self, validate_dns_resolvers};
 use crate::{dns::protocol::QueryType, network::types::TransportProtocol, timing::delay::Delay};
 
 pub const PROGRESS_TICK_CHARS: &str = "/|\\- ";
+pub const MAX_THREADS: usize = 1024;
 
 /// Operation modes for the program
 #[derive(ValueEnum, Clone, Debug, PartialEq, Eq)]
@@ -157,6 +158,49 @@ impl CommandArgs {
             return Err("The argument '--quiet' requires '--json <OUTPUT_FILE>'".to_string());
         }
 
+        if let Some(threads) = self.threads
+            && !(1..=MAX_THREADS).contains(&threads)
+        {
+            return Err(format!(
+                "The argument '--threads <N>' must be between 1 and {MAX_THREADS}"
+            ));
+        }
+
+        match self.operation_mode {
+            OperationMode::ReverseIp => {
+                if validation::is_valid_domain(&self.target) {
+                    return Err(
+                        "Reverse IP mode requires an IP address, CIDR, IP range, or comma-separated IP list"
+                            .to_string(),
+                    );
+                }
+            }
+            OperationMode::BasicEnumeration
+            | OperationMode::SubdomainEnumeration
+            | OperationMode::CertSearch
+            | OperationMode::TldExpansion => {
+                if !validation::is_valid_domain(&self.target) {
+                    return Err(
+                        "This operation mode requires a valid domain name as '--target'"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        if let Some(json_path) = &self.json {
+            let trimmed = json_path.trim();
+            if trimmed.is_empty()
+                || trimmed.ends_with('/')
+                || trimmed.ends_with('\\')
+                || std::path::Path::new(trimmed).is_dir()
+            {
+                return Err(
+                    "The argument '--json <OUTPUT_FILE>' must be a valid file path".to_string(),
+                );
+            }
+        }
+
         Ok(())
     }
 }
@@ -304,5 +348,49 @@ mod tests {
             CommandArgs::try_parse_from(["reccedns", "-m", "c", "-t", "example.com", "--quiet"])
                 .unwrap();
         assert!(quiet_without_json.validate().is_err());
+    }
+
+    #[test]
+    fn test_validate_threads_target_mode_and_json_path() {
+        let zero_threads =
+            CommandArgs::try_parse_from(["reccedns", "-m", "c", "-t", "example.com", "-T", "0"])
+                .unwrap();
+        assert!(zero_threads.validate().is_err());
+
+        let huge_threads =
+            CommandArgs::try_parse_from(["reccedns", "-m", "c", "-t", "example.com", "-T", "5000"])
+                .unwrap();
+        assert!(huge_threads.validate().is_err());
+
+        let ip_for_subdomain = CommandArgs::try_parse_from([
+            "reccedns",
+            "-m",
+            "s",
+            "-t",
+            "1.1.1.1",
+            "-d",
+            "1.1.1.1",
+            "-w",
+            "words.txt",
+        ])
+        .unwrap();
+        assert!(ip_for_subdomain.validate().is_err());
+
+        let domain_for_reverse = CommandArgs::try_parse_from([
+            "reccedns",
+            "-m",
+            "r",
+            "-t",
+            "example.com",
+            "-d",
+            "1.1.1.1",
+        ])
+        .unwrap();
+        assert!(domain_for_reverse.validate().is_err());
+
+        let empty_json =
+            CommandArgs::try_parse_from(["reccedns", "-m", "c", "-t", "example.com", "--json", ""])
+                .unwrap();
+        assert!(empty_json.validate().is_err());
     }
 }

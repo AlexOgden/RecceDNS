@@ -154,7 +154,7 @@ pub async fn enumerate_subdomains(
     }
 
     if let (Some(output), Some(file)) = (results_output, &cmd_args.json) {
-        output.write_to_file_async(file).await?;
+        output.write_to_file_async(file, cmd_args.quiet).await?;
     }
 
     Ok(())

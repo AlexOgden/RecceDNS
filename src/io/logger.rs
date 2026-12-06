@@ -13,9 +13,9 @@ const fn is_unsafe_terminal_char(c: char) -> bool {
     matches!(
         c,
         '\x00'..='\x08'
-            | '\x0B'..='\x1F'
+            | '\x0A'..='\x1F'
             | '\x7F'..='\u{009F}'
-            | '\u{202A}'..='\u{202E}'
+            | '\u{2028}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}'
     )
 }
@@ -83,13 +83,7 @@ pub fn clear_line() {
         return;
     }
 
-    if cfg!(target_os = "windows") {
-        // On Windows clear only the current line
-        print!("\r\x1b[2K");
-    } else {
-        // On Linux Clear the previous line
-        print!("\x1b[F\x1b[K");
-    }
+    print!("\r\x1b[2K");
     if let Err(error) = std::io::stdout().flush() {
         status(
             &Status::Error,
@@ -155,7 +149,7 @@ mod tests {
 
     #[test]
     fn test_sanitize_terminal_borrows_clean_text() {
-        let input = "sub.example.com\tOK\n";
+        let input = "sub.example.com\tOK";
         let out = sanitize_terminal(input);
         assert!(matches!(out, Cow::Borrowed(_)));
         assert_eq!(out, input);
@@ -163,9 +157,10 @@ mod tests {
 
     #[test]
     fn test_sanitize_terminal_strips_ansi_control_and_bidi() {
-        let dirty = "sub\x1b[31m.evil\r\x00\x07\u{009B}2J\u{202E}.com\n\t";
+        let dirty =
+            "sub\x1b[31m.evil\r\n[+] forged\u{2028}\u{2029}\x00\x07\u{009B}2J\u{202E}.com\t";
         let clean = sanitize_terminal(dirty);
         assert!(matches!(clean, Cow::Owned(_)));
-        assert_eq!(clean, "sub[31m.evil2J.com\n\t");
+        assert_eq!(clean, "sub[31m.evil[+] forged2J.com\t");
     }
 }

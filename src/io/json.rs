@@ -7,6 +7,7 @@ use std::path::Path;
 use crate::dns::protocol::ResourceRecord;
 use crate::log_info;
 
+#[cfg(test)]
 pub trait Output {
     fn write_to_file(&self, output_file: &str) -> Result<()>;
 }
@@ -24,13 +25,14 @@ pub struct RecceResult {
     pub records: Vec<ResourceRecord>,
 }
 
+#[cfg(test)]
 impl Output for RecceOutput {
     fn write_to_file(&self, output_file: &str) -> Result<()> {
-        write_json(&self, output_file)
+        write_json(&self, output_file, false)
     }
 }
 
-fn write_json<T: Serialize>(data: &T, output_file: &str) -> Result<()> {
+fn write_json<T: Serialize>(data: &T, output_file: &str, quiet: bool) -> Result<()> {
     let output_file = if Path::new(output_file)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
@@ -45,7 +47,9 @@ fn write_json<T: Serialize>(data: &T, output_file: &str) -> Result<()> {
     serde_json::to_writer_pretty(&mut writer, data)?;
     writer.flush()?;
 
-    log_info!(format!("JSON output written to: {}", output_file));
+    if !quiet {
+        log_info!(format!("JSON output written to: {}", output_file));
+    }
 
     Ok(())
 }
@@ -62,9 +66,9 @@ impl RecceOutput {
         self.results.push(RecceResult { domain, records });
     }
 
-    pub async fn write_to_file_async(self, output_file: &str) -> Result<()> {
+    pub async fn write_to_file_async(self, output_file: &str, quiet: bool) -> Result<()> {
         let path = output_file.to_owned();
-        tokio::task::spawn_blocking(move || self.write_to_file(&path))
+        tokio::task::spawn_blocking(move || write_json(&self, &path, quiet))
             .await
             .map_err(|e| anyhow::anyhow!("JSON write task failed: {e}"))?
     }
@@ -108,7 +112,7 @@ mod tests {
         let mut output = RecceOutput::new("example.org".to_string());
         output.add_result("api.example.org".to_string(), vec![]);
         output
-            .write_to_file_async(path.to_str().unwrap())
+            .write_to_file_async(path.to_str().unwrap(), true)
             .await
             .unwrap();
 

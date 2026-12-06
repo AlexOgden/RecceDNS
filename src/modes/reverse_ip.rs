@@ -111,7 +111,9 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
     }
 
     if let (Some(output), Some(json_path)) = (state.results_output, &cmd_args.json) {
-        output.write_to_file_async(json_path).await?;
+        output
+            .write_to_file_async(json_path, cmd_args.quiet)
+            .await?;
     }
     Ok(())
 }

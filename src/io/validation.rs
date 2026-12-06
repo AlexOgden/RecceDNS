@@ -10,7 +10,7 @@ use crate::network::check;
 const MAX_LABEL_LENGTH: usize = 63;
 const MAX_DOMAIN_LENGTH: usize = 253;
 
-fn is_valid_domain_label(label: &str) -> bool {
+pub fn is_valid_domain_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_LABEL_LENGTH {
         return false;
@@ -24,7 +24,18 @@ fn is_valid_domain_label(label: &str) -> bool {
         && (bytes.len() <= 2 || bytes[1..bytes.len() - 1].iter().copied().all(is_mid))
 }
 
-fn is_valid_domain(input: &str) -> bool {
+fn is_valid_tld(tld: &str) -> bool {
+    if !(2..=MAX_LABEL_LENGTH).contains(&tld.len()) {
+        return false;
+    }
+    if tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return true;
+    }
+    tld.len() > 4 && tld[..4].eq_ignore_ascii_case("xn--") && is_valid_domain_label(tld)
+}
+
+#[must_use]
+pub fn is_valid_domain(input: &str) -> bool {
     let domain = input.strip_suffix('.').unwrap_or(input);
     if domain.is_empty() || domain.len() > MAX_DOMAIN_LENGTH {
         return false;
@@ -34,8 +45,7 @@ fn is_valid_domain(input: &str) -> bool {
         return false;
     };
 
-    if !(2..=MAX_LABEL_LENGTH).contains(&tld.len()) || !tld.bytes().all(|b| b.is_ascii_alphabetic())
-    {
+    if !is_valid_tld(tld) {
         return false;
     }
 
@@ -133,15 +143,16 @@ pub fn validate_dns_resolvers(servers: &str) -> Result<String> {
         ));
     }
 
-    let looks_like_file = !servers.contains(',')
-        && (servers.contains('/')
-            || servers.contains('\\')
-            || path.extension().is_some_and(|ext| {
+    let before_comment = check::strip_comment(servers).trim();
+    let looks_like_file = !before_comment.contains(',')
+        && (before_comment.contains('/')
+            || before_comment.contains('\\')
+            || Path::new(before_comment).extension().is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("txt")
                     || ext.eq_ignore_ascii_case("conf")
                     || ext.eq_ignore_ascii_case("list")
             }))
-        && !servers.contains("//");
+        && !before_comment.contains("//");
 
     if looks_like_file {
         return Err(anyhow!("DNS resolvers file not found: '{servers}'"));
@@ -182,6 +193,7 @@ pub fn parse_ipv4_with_port(input: &str) -> Result<SocketAddr> {
         let port = port_part
             .parse::<u16>()
             .with_context(|| format!("Invalid port number: {port_part}"))?;
+        ensure!(port != 0, "Invalid port number: 0");
         Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
     } else {
         let ip = input
@@ -598,8 +610,21 @@ mod test {
 
     #[test]
     fn test_validate_dns_resolvers_with_comments() {
-        let res = validate_dns_resolvers("8.8.8.8 # google , 1.1.1.1 // cloudflare").unwrap();
+        let res = validate_dns_resolvers("8.8.8.8 # google\n1.1.1.1 // cloudflare").unwrap();
         assert_eq!(res, "8.8.8.8,1.1.1.1");
+
+        let with_slash_comment = validate_dns_resolvers("1.1.1.1 # primary/backup").unwrap();
+        assert_eq!(with_slash_comment, "1.1.1.1");
+    }
+
+    #[test]
+    fn test_valid_punycode_tld_and_reject_zero_port() {
+        assert_eq!(
+            validate_target("example.xn--p1ai").unwrap(),
+            "example.xn--p1ai"
+        );
+        assert!(parse_ipv4_with_port("1.1.1.1:0").is_err());
+        assert!(validate_ipv4("1.1.1.1:0").is_err());
     }
 
     #[test]

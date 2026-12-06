@@ -111,7 +111,9 @@ pub async fn enumerate_records(cmd_args: &CommandArgs, dns_resolvers: &[SocketAd
     }
 
     if let (Some(output_file), Some(data_output)) = (&cmd_args.json, data_output) {
-        data_output.write_to_file_async(output_file).await?;
+        data_output
+            .write_to_file_async(output_file, cmd_args.quiet)
+            .await?;
     }
 
     Ok(())
