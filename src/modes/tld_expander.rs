@@ -36,8 +36,7 @@ use crate::{
 const IANA_TLD_URL: &str = "https://data.iana.org/TLD/tlds-alpha-by-domain.txt";
 const DEFAULT_QUERY_TYPES: &[QueryType] = &[QueryType::A, QueryType::AAAA];
 
-type TldResult =
-    Result<(String, SocketAddr, HashSet<ResourceRecord>), (String, SocketAddr, DnsError)>;
+type TldResult = Result<(String, SocketAddr, Vec<ResourceRecord>), (String, SocketAddr, DnsError)>;
 
 #[derive(Clone)]
 struct TldContext {
@@ -226,8 +225,7 @@ async fn collect_tld_results(
                 print_query_result(cmd_args, &fqdn, None, resolver, Some(&results));
 
                 if let Some(output) = results_output.as_mut() {
-                    let records: Vec<ResourceRecord> = results.into_iter().collect();
-                    output.add_result(fqdn, records);
+                    output.add_result(fqdn, results);
                 }
             }
             Err((fqdn, resolver, error)) => {

@@ -235,10 +235,17 @@ fn dispatch_udp_response(
     let _ = entry.sender.send(Ok(packet_buffer));
 }
 
+#[cfg(test)]
 fn parse_dns_packet(data: &[u8]) -> Result<DnsPacket, DnsError> {
     let mut packet_buffer = PacketBuffer::from_slice(data)
         .map_err(|e| DnsError::Internal(format!("Failed to create PacketBuffer: {e}")))?;
     DnsPacket::from_buffer(&mut packet_buffer)
+}
+
+fn parse_dns_packet_owned(data: Vec<u8>) -> Result<DnsPacket, DnsError> {
+    let mut packet_buffer = PacketBuffer::from_vec(data)
+        .map_err(|e| DnsError::Internal(format!("Failed to create PacketBuffer: {e}")))?;
+    DnsPacket::from_buffer_answers_only(&mut packet_buffer)
 }
 
 fn format_query_domain(domain: &str, query_type: QueryType) -> Cow<'_, str> {
@@ -288,30 +295,11 @@ fn serialize_query_for_qname(
     }
 
     let mut buffer = PacketBuffer::new();
+    let [id_hi, id_lo] = query_id.to_be_bytes();
+    let header_bytes = [id_hi, id_lo, u8::from(recursion), 0, 0, 1, 0, 0, 0, 0, 0, 0];
     buffer
-        .write_u16(query_id)
-        .map_err(|e| DnsError::Internal(format!("Failed to write query ID: {e}")))?;
-
-    let flags_byte0 = u8::from(recursion);
-    buffer
-        .write_u8(flags_byte0)
-        .map_err(|e| DnsError::Internal(format!("Failed to write header flags: {e}")))?;
-    buffer
-        .write_u8(0u8)
-        .map_err(|e| DnsError::Internal(format!("Failed to write header flags: {e}")))?;
-
-    buffer
-        .write_u16(1)
-        .map_err(|e| DnsError::Internal(format!("Failed to write question count: {e}")))?;
-    buffer
-        .write_u16(0)
-        .map_err(|e| DnsError::Internal(format!("Failed to write answer count: {e}")))?;
-    buffer
-        .write_u16(0)
-        .map_err(|e| DnsError::Internal(format!("Failed to write auth count: {e}")))?;
-    buffer
-        .write_u16(0)
-        .map_err(|e| DnsError::Internal(format!("Failed to write additional count: {e}")))?;
+        .write_slice(&header_bytes)
+        .map_err(|e| DnsError::Internal(format!("Failed to write DNS header: {e}")))?;
 
     buffer
         .write_qname(qname)
@@ -439,10 +427,13 @@ impl TcpEndpointPool {
     }
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 struct ResolverInner {
     udp_entries: Box<[UdpSocketEntry]>,
     tcp_pools: DashMap<SocketAddr, Arc<TcpEndpointPool>>,
-    next_udp_socket_index: atomic::AtomicUsize,
+    next_udp_socket_index: CachePadded<atomic::AtomicUsize>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -477,7 +468,7 @@ impl AsyncResolver {
             inner: Arc::new(ResolverInner {
                 udp_entries: udp_entries.into_boxed_slice(),
                 tcp_pools: DashMap::new(),
-                next_udp_socket_index: atomic::AtomicUsize::new(0),
+                next_udp_socket_index: CachePadded(atomic::AtomicUsize::new(0)),
                 shutdown_tx,
             }),
         })
@@ -601,6 +592,7 @@ impl AsyncResolver {
         let socket_index = self
             .inner
             .next_udp_socket_index
+            .0
             .fetch_add(1, Ordering::Relaxed)
             % self.inner.udp_entries.len();
         let entry = &self.inner.udp_entries[socket_index];
@@ -649,7 +641,7 @@ impl AsyncResolver {
                 .await;
         }
 
-        let response = DnsPacket::from_buffer(&mut response_buffer)?;
+        let response = DnsPacket::from_buffer_answers_only(&mut response_buffer)?;
 
         Self::validate_response(&response, query_id, &expected_qname, *query_type)?;
         Self::process_dns_result(response)
@@ -669,13 +661,17 @@ impl AsyncResolver {
         let request_buffer =
             serialize_query_for_qname(query_id, &expected_qname, *query_type, recursion)?;
 
-        let endpoint_pool = self
-            .inner
-            .tcp_pools
-            .entry(dns_resolver)
-            .or_insert_with(|| Arc::new(TcpEndpointPool::new()))
-            .value()
-            .clone();
+        let endpoint_pool = self.inner.tcp_pools.get(&dns_resolver).map_or_else(
+            || {
+                self.inner
+                    .tcp_pools
+                    .entry(dns_resolver)
+                    .or_insert_with(|| Arc::new(TcpEndpointPool::new()))
+                    .value()
+                    .clone()
+            },
+            |existing| Arc::clone(existing.value()),
+        );
         let _permit = timeout_at(deadline, endpoint_pool.semaphore.acquire())
             .await
             .map_err(|_| DnsError::Timeout(dns_resolver.to_string()))?
@@ -800,7 +796,8 @@ impl AsyncResolver {
         .await
         .map_err(TcpExchangeError::Other)?;
 
-        let response_packet = parse_dns_packet(&response_body).map_err(TcpExchangeError::Other)?;
+        let response_packet =
+            parse_dns_packet_owned(response_body).map_err(TcpExchangeError::Other)?;
         Self::validate_response(&response_packet, query_id, expected_qname, expected_qtype)
             .map_err(TcpExchangeError::Other)?;
 

@@ -11,12 +11,16 @@ pub enum Delay {
     Adaptive(Arc<AdaptiveDelayState>),
 }
 
+#[repr(align(64))]
+#[derive(Debug)]
+struct CachePadded<T>(T);
+
 #[derive(Debug)]
 pub struct AdaptiveDelayState {
     min_delay: u64,
     max_delay: u64,
-    current_delay: AtomicU64,
-    window_state: AtomicU64,
+    current_delay: CachePadded<AtomicU64>,
+    window_state: CachePadded<AtomicU64>,
 }
 
 impl AdaptiveDelayState {
@@ -31,32 +35,33 @@ impl AdaptiveDelayState {
         Self {
             min_delay,
             max_delay,
-            current_delay: AtomicU64::new(min_delay),
-            window_state: AtomicU64::new(0),
+            current_delay: CachePadded(AtomicU64::new(min_delay)),
+            window_state: CachePadded(AtomicU64::new(0)),
         }
     }
 
     fn record_window_sample(&self, success: bool) -> Option<(u32, u32)> {
-        let mut completed_window = None;
-        let _ = self
-            .window_state
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
-                let total = u32::try_from(state >> 32)
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(1);
-                let successes = u32::try_from(state & 0xFFFF_FFFF)
-                    .unwrap_or(0)
-                    .saturating_add(u32::from(success));
+        let inc = (1u64 << 32) | u64::from(success);
+        let prev = self.window_state.0.fetch_add(inc, Ordering::Relaxed);
+        let new_state = prev.wrapping_add(inc);
+        let new_total = u32::try_from(new_state >> 32).unwrap_or(u32::MAX);
 
-                if total >= Self::WINDOW_SIZE {
-                    completed_window = Some((successes, total));
-                    Some(0)
-                } else {
-                    completed_window = None;
-                    Some((u64::from(total) << 32) | u64::from(successes))
-                }
-            });
-        completed_window
+        if new_total < Self::WINDOW_SIZE {
+            return None;
+        }
+
+        // Only the thread winning the reset CAS acts on the completed window.
+        if self
+            .window_state
+            .0
+            .compare_exchange(new_state, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let new_successes = u32::try_from(new_state & 0xFFFF_FFFF).unwrap_or(0);
+            Some((new_successes, new_total))
+        } else {
+            None
+        }
     }
 
     /// Reports a successful query and adjusts delay downward
@@ -66,6 +71,7 @@ impl AdaptiveDelayState {
         {
             let _ =
                 self.current_delay
+                    .0
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                         let reduced = u64::try_from((u128::from(current) * 85) / 100)
                             .unwrap_or(self.max_delay);
@@ -79,6 +85,7 @@ impl AdaptiveDelayState {
         let _ = self.record_window_sample(false);
         let _ = self
             .current_delay
+            .0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 let increased = if current <= 1 {
                     current.saturating_add(5)
@@ -99,7 +106,7 @@ impl Delay {
                 let mut rng = rand::rng();
                 rng.random_range(*min..=*max)
             }
-            Self::Adaptive(state) => state.current_delay.load(Ordering::Relaxed),
+            Self::Adaptive(state) => state.current_delay.0.load(Ordering::Relaxed),
         }
     }
 
@@ -270,7 +277,7 @@ mod tests {
         let Delay::Adaptive(state) = &delay else {
             panic!("Expected Adaptive delay");
         };
-        state.current_delay.store(near_max - 1, Ordering::Relaxed);
+        state.current_delay.0.store(near_max - 1, Ordering::Relaxed);
         delay.report_query_result(false);
         assert_eq!(delay.get_delay(), near_max);
 

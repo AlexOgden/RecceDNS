@@ -7,7 +7,7 @@ use crate::dns::protocol::RData;
 
 use super::protocol::ResourceRecord;
 
-pub fn create_query_response_string(query_result: &HashSet<ResourceRecord>) -> String {
+pub fn create_query_response_string(query_result: &[ResourceRecord]) -> String {
     // Group ResourceRecords by their sanitized domain name and record type
     let mut domain_map: HashMap<Cow<'_, str>, HashMap<&str, HashSet<String>>> = HashMap::new();
 
@@ -23,18 +23,17 @@ pub fn create_query_response_string(query_result: &HashSet<ResourceRecord>) -> S
                 preference,
                 exchange,
             } => ("MX", format!("{preference} {exchange}")),
-            RData::SOA {
-                mname,
-                rname,
-                serial,
-                refresh,
-                retry,
-                expire,
-                minimum,
-            } => (
+            RData::SOA(soa) => (
                 "SOA",
                 format!(
-                    "{mname} {rname} Serial:{serial} Refresh:{refresh} Retry:{retry} Expire:{expire} Minimum:{minimum}"
+                    "{} {} Serial:{} Refresh:{} Retry:{} Expire:{} Minimum:{}",
+                    soa.mname,
+                    soa.rname,
+                    soa.serial,
+                    soa.refresh,
+                    soa.retry,
+                    soa.expire,
+                    soa.minimum
                 ),
             ),
             RData::SRV {
@@ -96,19 +95,20 @@ mod tests {
 
     #[test]
     fn test_create_query_response_string_sanitizes_control_chars() {
-        let mut records = HashSet::new();
-        records.insert(ResourceRecord {
-            name: "test\x1b[31m.example.com".to_string(),
-            class: 1,
-            ttl: 60,
-            data: RData::TXT("v=spf1 \x1b[2J~all\x07\n[+] forged".to_string()),
-        });
-        records.insert(ResourceRecord {
-            name: "test\r[31m.example.com".to_string(),
-            class: 1,
-            ttl: 60,
-            data: RData::A(std::net::Ipv4Addr::LOCALHOST),
-        });
+        let records = vec![
+            ResourceRecord {
+                name: "test\x1b[31m.example.com".to_string(),
+                class: 1,
+                ttl: 60,
+                data: RData::TXT("v=spf1 \x1b[2J~all\x07\n[+] forged".to_string()),
+            },
+            ResourceRecord {
+                name: "test\r[31m.example.com".to_string(),
+                class: 1,
+                ttl: 60,
+                data: RData::A(std::net::Ipv4Addr::LOCALHOST),
+            },
+        ];
 
         let formatted = create_query_response_string(&records);
         assert!(!formatted.contains('\x1b'));

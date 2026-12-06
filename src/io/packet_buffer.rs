@@ -50,6 +50,19 @@ impl PacketBuffer {
         })
     }
 
+    pub fn from_vec(data: Vec<u8>) -> Result<Self> {
+        if data.len() > MAX_PACKET_SIZE {
+            return Err(anyhow!("Data too large"));
+        }
+        let len = data.len();
+        Ok(Self {
+            storage: BufferStorage::Heap(data),
+            pos: 0,
+            len,
+        })
+    }
+
+    #[cfg(test)]
     pub fn from_slice(data: &[u8]) -> Result<Self> {
         if data.len() > MAX_PACKET_SIZE {
             return Err(anyhow!("Data too large"));
@@ -289,10 +302,26 @@ impl PacketBuffer {
                         return Err(anyhow!("QNAME exceeds maximum length"));
                     }
 
+                    outstr.reserve(delim.len() + label_len);
                     outstr.push_str(delim);
                     let label_bytes = self.get_range(pos, label_len)?;
-                    for &b in label_bytes {
-                        outstr.push(char::from(b).to_ascii_lowercase());
+                    if label_bytes.is_ascii() {
+                        if label_bytes.iter().any(u8::is_ascii_uppercase) {
+                            let mut lower_buf = [0u8; 63];
+                            let n = label_bytes.len().min(lower_buf.len());
+                            for (dst, &src) in lower_buf[..n].iter_mut().zip(&label_bytes[..n]) {
+                                *dst = src.to_ascii_lowercase();
+                            }
+                            if let Ok(s) = std::str::from_utf8(&lower_buf[..n]) {
+                                outstr.push_str(s);
+                            }
+                        } else if let Ok(s) = std::str::from_utf8(label_bytes) {
+                            outstr.push_str(s);
+                        }
+                    } else {
+                        for &b in label_bytes {
+                            outstr.push(char::from(b).to_ascii_lowercase());
+                        }
                     }
 
                     delim = ".";
@@ -360,6 +389,23 @@ impl PacketBuffer {
         Ok(())
     }
 
+    pub fn write_slice(&mut self, data: &[u8]) -> Result<()> {
+        let new_pos = self
+            .pos
+            .checked_add(data.len())
+            .ok_or_else(|| anyhow!("Position overflow"))?;
+        if new_pos > self.capacity() {
+            return Err(anyhow!("End of buffer"));
+        }
+        let start = self.pos;
+        self.as_mut_slice()[start..new_pos].copy_from_slice(data);
+        self.pos = new_pos;
+        if self.pos > self.len {
+            self.len = self.pos;
+        }
+        Ok(())
+    }
+
     pub fn write_qname(&mut self, domain: &str) -> Result<()> {
         let domain = domain.strip_suffix('.').unwrap_or(domain);
         if domain.is_empty() {
@@ -376,9 +422,7 @@ impl PacketBuffer {
             }
             let q_length = u8::try_from(part.len()).map_err(|_| anyhow!("Domain part too long"))?;
             self.write_u8(q_length)?;
-            for &byte in part.as_bytes() {
-                self.write_u8(byte)?;
-            }
+            self.write_slice(part.as_bytes())?;
         }
         self.write_u8(0)?;
         Ok(())
@@ -684,5 +728,22 @@ mod tests {
         buffer.set_data(&[1, 2, 3, 4, 5]).unwrap();
         buffer.set_pos(3).unwrap();
         assert_eq!(buffer.get_buffer_to_pos(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn test_from_vec_write_slice_and_mixed_case_qname() {
+        let mut out_buf = PacketBuffer::new();
+        out_buf.write_slice(&[0xAA, 0xBB]).unwrap();
+        out_buf.write_qname("Api.ExAmPlE.Com").unwrap();
+        let bytes = out_buf.get_buffer_to_pos().to_vec();
+        assert_eq!(&bytes[..2], &[0xAA, 0xBB]);
+
+        let mut vec_buf = PacketBuffer::from_vec(bytes).unwrap();
+        assert_eq!(vec_buf.read_u16().unwrap(), 0xAABB);
+        let mut name = String::new();
+        vec_buf.read_qname(&mut name).unwrap();
+        assert_eq!(name, "api.example.com");
+
+        assert!(PacketBuffer::from_vec(vec![0u8; MAX_PACKET_SIZE + 1]).is_err());
     }
 }

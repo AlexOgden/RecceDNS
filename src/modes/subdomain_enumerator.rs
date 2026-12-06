@@ -35,7 +35,7 @@ use crate::{
 };
 
 type SubdomainResult =
-    Result<(String, SocketAddr, HashSet<ResourceRecord>), (String, SocketAddr, DnsError)>;
+    Result<(String, SocketAddr, Vec<ResourceRecord>), (String, SocketAddr, DnsError)>;
 
 #[derive(Clone)]
 struct SubdomainContext {
@@ -505,8 +505,7 @@ async fn collect_worker_outcomes(
                 );
 
                 if let Some(output) = state.results_output.as_mut() {
-                    let records: Vec<ResourceRecord> = results.into_iter().collect();
-                    output.add_result(format!("{subdomain}.{}", config.cmd_args.target), records);
+                    output.add_result(format!("{subdomain}.{}", config.cmd_args.target), results);
                 }
 
                 if config.collect_discovered {
@@ -665,8 +664,7 @@ async fn process_failed_subdomains(
                     Some(&results),
                 );
                 if let Some(output) = results_output.as_mut() {
-                    let records: Vec<ResourceRecord> = results.into_iter().collect();
-                    output.add_result(format!("{name}.{}", cmd_args.target), records);
+                    output.add_result(format!("{name}.{}", cmd_args.target), results);
                 }
                 found_count += 1;
             }
