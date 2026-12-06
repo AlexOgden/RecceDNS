@@ -6,6 +6,8 @@ use std::{
 
 use anyhow::Result;
 
+const MAX_MUTATIONS_PER_BASE: usize = 4096;
+
 #[derive(Debug, Clone)]
 pub struct MutationEngine {
     rules: Vec<String>,
@@ -66,24 +68,31 @@ impl MutationEngine {
     /// Mutates a base subdomain, returning unique valid permutations.
     #[must_use]
     pub fn mutate(&self, base: &str) -> Vec<String> {
-        let capacity: usize = self
+        let capacity = self
             .rules
             .iter()
-            .map(|rule| {
-                if rule.contains("[word]") {
+            .fold(0usize, |acc, rule| {
+                let inc = if rule.contains("[word]") {
                     self.words.len()
                 } else {
                     1
-                }
+                };
+                acc.saturating_add(inc)
             })
-            .sum();
+            .min(MAX_MUTATIONS_PER_BASE);
         let mut results = Vec::with_capacity(capacity);
         let mut seen = HashSet::with_capacity(capacity);
 
         for rule in &self.rules {
+            if results.len() >= MAX_MUTATIONS_PER_BASE {
+                break;
+            }
             let sub_applied = rule.replace("[sub]", base);
             if rule.contains("[word]") {
                 for word in &self.words {
+                    if results.len() >= MAX_MUTATIONS_PER_BASE {
+                        break;
+                    }
                     let mutated = sub_applied.replace("[word]", word);
                     if is_valid_mutated_subdomain(&mutated) && seen.insert(mutated.clone()) {
                         results.push(mutated);

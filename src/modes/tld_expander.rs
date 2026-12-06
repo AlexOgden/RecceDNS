@@ -54,7 +54,7 @@ const fn resolve_effective_query_types(configured: &[QueryType]) -> &[QueryType]
 
 pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]) -> Result<()> {
     let interrupted = interrupt::initialize_interrupt_handler()?;
-    let tld_list_vec = get_tld_list(cmd_args).await?;
+    let tld_list_vec = get_tld_list(cmd_args, &interrupted).await?;
     let target_base_domain = strip_tld(&cmd_args.target, &tld_list_vec);
 
     let mut results_output = cmd_args
@@ -62,19 +62,23 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
         .as_ref()
         .map(|_| RecceOutput::new(cmd_args.target.clone()));
 
-    let num_threads = cmd_args.threads.unwrap_or_else(|| {
-        let cpus = crate::cpu::count();
-        if cpus > 6 {
-            6
-        } else {
-            max(cpus.saturating_sub(1), 1)
-        }
-    });
+    let num_threads = cmd_args
+        .threads
+        .unwrap_or_else(|| {
+            let cpus = crate::cpu::count();
+            if cpus > 6 {
+                6
+            } else {
+                max(cpus.saturating_sub(1), 1)
+            }
+        })
+        .clamp(1, cli::MAX_THREADS);
 
     if !cmd_args.quiet {
+        let clean_domain = logger::sanitize_terminal(&target_base_domain);
         log_info!(format!(
             "Starting TLD expansion for {} with {} threads",
-            target_base_domain.cyan().italic(),
+            clean_domain.as_ref().cyan().italic(),
             num_threads.to_string().bold()
         ));
     }
@@ -97,9 +101,7 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
         target_base_domain.clone(),
     );
 
-    let slot_limit = num_threads
-        .saturating_mul(32)
-        .clamp(num_threads, 4096.max(num_threads));
+    let slot_limit = num_threads.saturating_mul(32).clamp(1, 4096);
     let rx = spawn_tld_workers(tld_list_vec, shared_context, slot_limit, &interrupted);
 
     let found_count = collect_tld_results(
@@ -108,7 +110,6 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
         total_tlds,
         progress_bar.as_ref(),
         &interrupted,
-        &pool,
         &mut results_output,
     )
     .await;
@@ -119,11 +120,12 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
     pool.shutdown();
 
     if !cmd_args.quiet {
+        let clean_domain = logger::sanitize_terminal(&target_base_domain);
         log_info!(
             format!(
                 "Done! Found {} valid TLDs for {} in {:.2?}",
                 found_count.to_string().bold(),
-                target_base_domain.cyan().italic(),
+                clean_domain.as_ref().cyan().italic(),
                 start_time.elapsed()
             ),
             true
@@ -203,7 +205,6 @@ async fn collect_tld_results(
     total_tlds: u64,
     progress_bar: Option<&ProgressBar>,
     interrupted: &Arc<AtomicBool>,
-    pool: &AsyncResolver,
     results_output: &mut Option<RecceOutput>,
 ) -> usize {
     let mut found_count = 0usize;
@@ -216,7 +217,6 @@ async fn collect_tld_results(
                 logger::clear_line();
                 log_warn!("Interrupted by user".to_string(), true);
             }
-            pool.shutdown();
             break;
         }
 
@@ -270,14 +270,14 @@ async fn resolve_tld(ctx: &TldContext, tld: &str) -> TldResult {
 }
 
 fn strip_tld<T: AsRef<str>>(domain: &str, tld_list: impl IntoIterator<Item = T>) -> String {
-    let normalized = domain.replace(',', ".");
+    let normalized = domain.trim().trim_end_matches('.').replace(',', ".");
     let mut tlds: Vec<T> = tld_list.into_iter().collect();
 
     // Sort so that longer TLDs (e.g. "co.uk") come before shorter ones (e.g. "uk")
     tlds.sort_by_key(|t| Reverse(t.as_ref().len()));
 
     for candidate in &tlds {
-        let candidate = candidate.as_ref();
+        let candidate = candidate.as_ref().trim().trim_start_matches('.');
         if candidate.is_empty() {
             continue;
         }
@@ -299,18 +299,38 @@ fn strip_tld<T: AsRef<str>>(domain: &str, tld_list: impl IntoIterator<Item = T>)
     normalized
 }
 
-async fn get_tld_list(cmd_args: &CommandArgs) -> Result<Vec<String>> {
+fn filter_custom_tld_lines(raw_lines: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(raw_lines.len());
+    let mut cleaned = Vec::with_capacity(raw_lines.len());
+    for line in raw_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let tld = trimmed.trim_start_matches('.').to_ascii_lowercase();
+        if !tld.is_empty() && seen.insert(tld.clone()) {
+            cleaned.push(tld);
+        }
+    }
+    cleaned
+}
+
+async fn get_tld_list(
+    cmd_args: &CommandArgs,
+    interrupted: &Arc<AtomicBool>,
+) -> Result<Vec<String>> {
     if let Some(wordlist_path) = &cmd_args.wordlist {
         let path = PathBuf::from(wordlist_path);
-        let tld_list = tokio::task::spawn_blocking(move || wordlist::read_subdomain_list(&path))
+        let raw_lines = tokio::task::spawn_blocking(move || wordlist::read_subdomain_list(&path))
             .await
             .map_err(|e| anyhow::anyhow!("Failed to read TLD wordlist task: {e}"))??;
+        let tld_list = filter_custom_tld_lines(raw_lines);
         if !cmd_args.quiet {
             log_success!(format!("Using wordlist with {} TLDs", tld_list.len()));
         }
         Ok(tld_list)
     } else {
-        let iana_list = retrieve_iana_tld_list(cmd_args).await?;
+        let iana_list = retrieve_iana_tld_list(cmd_args, interrupted).await?;
         if !cmd_args.quiet {
             log_success!(format!(
                 "Fetched IANA TLD list with {} TLDs",
@@ -321,7 +341,16 @@ async fn get_tld_list(cmd_args: &CommandArgs) -> Result<Vec<String>> {
     }
 }
 
-async fn retrieve_iana_tld_list(cmd_args: &CommandArgs) -> Result<Vec<String>> {
+async fn wait_for_interrupt(interrupted: &Arc<AtomicBool>) {
+    while !interrupted.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn retrieve_iana_tld_list(
+    cmd_args: &CommandArgs,
+    interrupted: &Arc<AtomicBool>,
+) -> Result<Vec<String>> {
     let spinner = (!cmd_args.quiet).then(|| {
         let s = cli::setup_basic_spinner();
         s.set_message("Fetching IANA TLD list...");
@@ -332,16 +361,37 @@ async fn retrieve_iana_tld_list(cmd_args: &CommandArgs) -> Result<Vec<String>> {
     let tld_list = {
         let mut attempt = 1;
         loop {
-            match fetch_and_filter_tld_list().await {
+            let fetch_result = tokio::select! {
+                biased;
+                () = wait_for_interrupt(interrupted) => {
+                    if let Some(s) = &spinner {
+                        s.finish_and_clear();
+                    }
+                    return Err(anyhow::anyhow!("Aborted by user"));
+                }
+                res = fetch_and_filter_tld_list() => res,
+            };
+
+            match fetch_result {
                 Ok(list) => break list,
                 Err(e) if attempt < max_attempts && !cmd_args.no_retry => {
-                    if !cmd_args.quiet {
+                    if !cmd_args.quiet && !cmd_args.no_print_errors {
+                        let err_text = e.to_string();
                         log_error!(format!(
-                            "Attempt {}/{} failed: {}. Retrying...",
-                            attempt, max_attempts, e
+                            "Attempt {attempt}/{max_attempts} failed: {}. Retrying...",
+                            logger::sanitize_terminal(&err_text)
                         ));
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::select! {
+                        biased;
+                        () = wait_for_interrupt(interrupted) => {
+                            if let Some(s) = &spinner {
+                                s.finish_and_clear();
+                            }
+                            return Err(anyhow::anyhow!("Aborted by user"));
+                        }
+                        () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
                     attempt += 1;
                 }
                 Err(e) => {
@@ -465,6 +515,21 @@ mod tests {
     fn test_strip_tld_preserves_partial_label_suffix() {
         let tlds = create_tld_set(&["com"]);
         assert_eq!(strip_tld("mycom", &tlds), "mycom");
+    }
+
+    #[test]
+    fn test_strip_tld_trims_trailing_dot_and_filters_custom_wordlist() {
+        let tlds = create_tld_set(&["com", "net"]);
+        assert_eq!(strip_tld("example.com.", &tlds), "example");
+
+        let filtered = filter_custom_tld_lines(vec![
+            "# comment".to_string(),
+            "  .COM  ".to_string(),
+            "net".to_string(),
+            "com".to_string(),
+            String::new(),
+        ]);
+        assert_eq!(filtered, vec!["com", "net"]);
     }
 
     async fn spawn_mock_tld_dns() -> (SocketAddr, tokio::task::JoinHandle<()>) {
