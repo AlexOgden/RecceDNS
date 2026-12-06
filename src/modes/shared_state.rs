@@ -408,7 +408,7 @@ fn format_query_error_line(
     is_retry: bool,
 ) -> Option<String> {
     if args.quiet
-        || (args.no_print_errors && !is_retry)
+        || args.no_print_errors
         || (!args.verbose
             && !is_retry
             && matches!(
@@ -724,6 +724,30 @@ mod tests {
         // Verify public printer wrappers honor quiet mode as a no-op.
         print_query_result(&quiet_args, "sub", Some("example.com"), resolver, None);
         print_query_error(&quiet_args, "sub", Some("example.com"), resolver, &nx, true);
+
+        let no_err_args = CommandArgs::parse_from([
+            "reccedns",
+            "-m",
+            "s",
+            "-t",
+            "example.com",
+            "-d",
+            "1.1.1.1",
+            "-w",
+            "words.txt",
+            "--no-print-errors",
+        ]);
+        assert!(
+            format_query_error_line(
+                &no_err_args,
+                "sub",
+                Some("example.com"),
+                resolver,
+                &nx,
+                true
+            )
+            .is_none()
+        );
     }
 
     #[test]

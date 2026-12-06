@@ -158,12 +158,10 @@ pub fn strip_comment(s: &str) -> &str {
 }
 
 fn iter_resolver_entries(input: &str) -> impl Iterator<Item = &str> {
-    input.lines().flat_map(|line| {
-        line.split(',')
-            .map(strip_comment)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    })
+    input
+        .lines()
+        .map(strip_comment)
+        .flat_map(|line| line.split(',').map(str::trim).filter(|s| !s.is_empty()))
 }
 
 /// Parses a comma-separated list of resolver strings into trimmed, non-empty elements,
@@ -200,16 +198,21 @@ pub fn dedup_resolvers(resolvers: &mut Vec<SocketAddr>) -> usize {
 
 /// Loads and parses DNS resolvers from a file path or comma-separated string,
 /// parses each address with an optional port, and deduplicates the list in-place.
+#[cfg(test)]
 pub fn load_resolvers(input: &str) -> Result<Vec<SocketAddr>> {
+    load_resolvers_with_quiet(input, false)
+}
+
+fn load_resolvers_with_quiet(input: &str, quiet: bool) -> Result<Vec<SocketAddr>> {
     let input = input.trim();
-    let mut resolvers = if Path::new(input).exists() {
+    let mut resolvers = if Path::new(input).is_file() {
         load_resolvers_from_file(input)?
     } else {
         parse_resolvers_str(input)?
     };
 
     let duplicates = dedup_resolvers(&mut resolvers);
-    if duplicates > 0 {
+    if duplicates > 0 && !quiet {
         log_info!(format!(
             "Removed {duplicates} duplicate DNS resolver(s), {} remaining",
             resolvers.len()
@@ -285,11 +288,12 @@ fn create_resolver_progress_bar(total: usize) -> ProgressBar {
     pb
 }
 
-/// Checks all resolvers concurrently, displaying an active progress bar, and returns
-/// the operational resolvers along with the check statistics.
+/// Checks all resolvers concurrently, displaying an active progress bar when not quiet,
+/// and returns the operational resolvers along with the check statistics.
 pub async fn check_dns_resolvers_with_stats(
     dns_resolvers: &[SocketAddr],
     transport_protocol: &TransportProtocol,
+    quiet: bool,
 ) -> (Vec<SocketAddr>, ResolverCheckStats) {
     if dns_resolvers.is_empty() {
         return (Vec::new(), ResolverCheckStats::default());
@@ -298,15 +302,17 @@ pub async fn check_dns_resolvers_with_stats(
     let resolver_pool = match AsyncResolver::new(None).await {
         Ok(pool) => pool,
         Err(e) => {
-            log_error!(format!(
-                "Failed to create DNS resolver for health check: {e}"
-            ));
+            if !quiet {
+                log_error!(format!(
+                    "Failed to create DNS resolver for health check: {e}"
+                ));
+            }
             return (Vec::new(), ResolverCheckStats::default());
         }
     };
 
     let total = dns_resolvers.len();
-    let pb = create_resolver_progress_bar(total);
+    let pb = (!quiet).then(|| create_resolver_progress_bar(total));
 
     let start_time = Instant::now();
     let mut tasks = JoinSet::new();
@@ -338,13 +344,15 @@ pub async fn check_dns_resolvers_with_stats(
 
         stats.record(outcome);
 
-        let label = if total == 1 { "resolver" } else { "resolvers" };
-        pb.set_message(format!(
-            "Checking {label} ({} operational, {} failed)",
-            stats.working.to_string().green(),
-            stats.failed.to_string().red()
-        ));
-        pb.inc(1);
+        if let Some(pb) = &pb {
+            let label = if total == 1 { "resolver" } else { "resolvers" };
+            pb.set_message(format!(
+                "Checking {label} ({} operational, {} failed)",
+                stats.working.to_string().green(),
+                stats.failed.to_string().red()
+            ));
+            pb.inc(1);
+        }
 
         if let Some((index, server)) = iter.next() {
             let pool = resolver_pool.clone();
@@ -358,7 +366,9 @@ pub async fn check_dns_resolvers_with_stats(
 
     resolver_pool.shutdown();
     stats.duration = start_time.elapsed();
-    pb.finish_and_clear();
+    if let Some(pb) = pb {
+        pb.finish_and_clear();
+    }
 
     let working_resolvers = dns_resolvers
         .iter()
@@ -371,15 +381,19 @@ pub async fn check_dns_resolvers_with_stats(
     (working_resolvers, stats)
 }
 
-/// Checks all resolvers concurrently with a progress bar, reports stats to stdout,
+/// Checks all resolvers concurrently with a progress bar, reports stats to stdout when not quiet,
 /// and returns the working resolvers in their original order.
 pub async fn check_dns_resolvers(
     dns_resolvers: &[SocketAddr],
     transport_protocol: &TransportProtocol,
+    quiet: bool,
 ) -> Vec<SocketAddr> {
-    let (working, stats) = check_dns_resolvers_with_stats(dns_resolvers, transport_protocol).await;
-    stats.print_summary();
-    println!();
+    let (working, stats) =
+        check_dns_resolvers_with_stats(dns_resolvers, transport_protocol, quiet).await;
+    if !quiet {
+        stats.print_summary();
+        println!();
+    }
     working
 }
 
@@ -388,12 +402,13 @@ pub async fn filter_working_resolvers(
     no_dns_check: bool,
     transport_protocol: &TransportProtocol,
     dns_resolvers: &[SocketAddr],
+    quiet: bool,
 ) -> Vec<SocketAddr> {
     if no_dns_check || dns_resolvers.is_empty() {
         return dns_resolvers.to_vec();
     }
 
-    check_dns_resolvers(dns_resolvers, transport_protocol).await
+    check_dns_resolvers(dns_resolvers, transport_protocol, quiet).await
 }
 
 /// Full initialization pipeline for DNS resolvers:
@@ -404,18 +419,20 @@ pub async fn initialize_resolvers(
     dns_resolvers_arg: &str,
     no_dns_check: bool,
     transport_protocol: &TransportProtocol,
+    quiet: bool,
 ) -> Result<Vec<SocketAddr>> {
     let arg_owned = dns_resolvers_arg.to_owned();
-    let resolvers = tokio::task::spawn_blocking(move || load_resolvers(&arg_owned))
-        .await
-        .map_err(|e| anyhow!("Resolver loading task failed: {e}"))??;
+    let resolvers =
+        tokio::task::spawn_blocking(move || load_resolvers_with_quiet(&arg_owned, quiet))
+            .await
+            .map_err(|e| anyhow!("Resolver loading task failed: {e}"))??;
     ensure!(
         !resolvers.is_empty(),
         "No DNS resolvers provided! At least one resolver must be specified."
     );
 
     let working_resolvers =
-        filter_working_resolvers(no_dns_check, transport_protocol, &resolvers).await;
+        filter_working_resolvers(no_dns_check, transport_protocol, &resolvers, quiet).await;
 
     ensure!(
         !working_resolvers.is_empty(),
@@ -451,7 +468,7 @@ mod tests {
 
     #[test]
     fn test_parse_resolver_list_ignores_comments() {
-        let list = parse_resolver_list("# comment, 1.1.1.1, // other, 8.8.8.8");
+        let list = parse_resolver_list("# comment, ignored\n1.1.1.1\n// other, ignored\n8.8.8.8");
         assert_eq!(list, vec!["1.1.1.1", "8.8.8.8"]);
     }
 
@@ -633,9 +650,20 @@ mod tests {
 
     #[test]
     fn test_parse_resolver_list_inline_comments() {
-        let input = "1.1.1.1 # Cloudflare, 8.8.8.8 // Google, 9.9.9.9";
+        let input = "1.1.1.1 # Cloudflare\n8.8.8.8 // Google\n9.9.9.9";
         let parsed = parse_resolver_list(input);
         assert_eq!(parsed, vec!["1.1.1.1", "8.8.8.8", "9.9.9.9"]);
+    }
+
+    #[test]
+    fn test_parse_resolvers_str_ignores_commas_in_comments() {
+        let input =
+            "# Resolvers: Cloudflare, Google\n1.1.1.1 # fast, public\n8.8.8.8:5353 // alt, port\n";
+        let parsed = parse_resolvers_str(input).unwrap();
+        assert_eq!(
+            parsed,
+            vec![make_addr([1, 1, 1, 1], 53), make_addr([8, 8, 8, 8], 5353)]
+        );
     }
 
     #[test]
@@ -659,9 +687,10 @@ mod tests {
         ));
         std::fs::write(&tmp, "1.1.1.1\n8.8.8.8:5353\n1.1.1.1:53\n").unwrap();
 
-        let loaded = initialize_resolvers(tmp.to_str().unwrap(), true, &TransportProtocol::UDP)
-            .await
-            .unwrap();
+        let loaded =
+            initialize_resolvers(tmp.to_str().unwrap(), true, &TransportProtocol::UDP, true)
+                .await
+                .unwrap();
         let _ = std::fs::remove_file(&tmp);
 
         assert_eq!(

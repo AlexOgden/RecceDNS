@@ -95,7 +95,9 @@ pub async fn search_certificates(cmd_args: &CommandArgs) -> Result<()> {
                 }
 
                 if let (Some(output), Some(json_path)) = (results_output, &cmd_args.json) {
-                    output.write_to_file_async(json_path).await?;
+                    output
+                        .write_to_file_async(json_path, cmd_args.quiet)
+                        .await?;
                 }
                 break;
             }

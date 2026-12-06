@@ -1,12 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use crate::dns::protocol::RData;
 
 use super::protocol::ResourceRecord;
 
 pub fn create_query_response_string(query_result: &HashSet<ResourceRecord>) -> String {
-    // Group ResourceRecords by their domain name and record type
-    let mut domain_map: HashMap<&str, HashMap<&str, HashSet<String>>> = HashMap::new();
+    // Group ResourceRecords by their sanitized domain name and record type
+    let mut domain_map: HashMap<Cow<'_, str>, HashMap<&str, HashSet<String>>> = HashMap::new();
 
     for response in query_result {
         let (record_type, record_data) = match &response.data {
@@ -55,8 +58,9 @@ pub fn create_query_response_string(query_result: &HashSet<ResourceRecord>) -> S
             RData::Unknown { qtype, data_len } => ("Unknown", format!("{qtype}: {data_len} bytes")),
         };
 
+        let clean_domain = crate::io::logger::sanitize_terminal(&response.name);
         domain_map
-            .entry(&response.name)
+            .entry(clean_domain)
             .or_default()
             .entry(record_type)
             .or_default()
@@ -66,7 +70,7 @@ pub fn create_query_response_string(query_result: &HashSet<ResourceRecord>) -> S
     // Prepare the final formatted output
     let mut formatted_domains: Vec<String> = domain_map
         .iter()
-        .map(|(domain, records)| {
+        .map(|(clean_domain, records)| {
             let mut formatted_records: Vec<String> = records
                 .iter()
                 .map(|(record_type, data_set)| {
@@ -76,7 +80,6 @@ pub fn create_query_response_string(query_result: &HashSet<ResourceRecord>) -> S
                 })
                 .collect();
             formatted_records.sort();
-            let clean_domain = crate::io::logger::sanitize_terminal(domain);
             format!("  {clean_domain}:\n{}", formatted_records.join("\n"))
         })
         .collect();
@@ -98,13 +101,22 @@ mod tests {
             name: "test\x1b[31m.example.com".to_string(),
             class: 1,
             ttl: 60,
-            data: RData::TXT("v=spf1 \x1b[2J~all\x07".to_string()),
+            data: RData::TXT("v=spf1 \x1b[2J~all\x07\n[+] forged".to_string()),
+        });
+        records.insert(ResourceRecord {
+            name: "test\r[31m.example.com".to_string(),
+            class: 1,
+            ttl: 60,
+            data: RData::A(std::net::Ipv4Addr::LOCALHOST),
         });
 
         let formatted = create_query_response_string(&records);
         assert!(!formatted.contains('\x1b'));
         assert!(!formatted.contains('\x07'));
+        assert!(!formatted.contains('\r'));
+        assert!(!formatted.contains("[+] forged\n"));
         assert!(formatted.contains("test[31m.example.com"));
-        assert!(formatted.contains("v=spf1 [2J~all"));
+        assert_eq!(formatted.matches("test[31m.example.com:").count(), 1);
+        assert!(formatted.contains("v=spf1 [2J~all[+] forged"));
     }
 }
