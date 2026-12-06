@@ -145,6 +145,11 @@ impl LookupContext {
         self.query_counter.load(Ordering::Relaxed)
     }
 
+    #[must_use]
+    pub fn resolver_pool_capacity(&self) -> usize {
+        self.resolver_pool.total_in_flight_capacity()
+    }
+
     pub async fn execute_query(
         &self,
         fqdn: &str,
@@ -367,6 +372,30 @@ impl LookupContext {
             error: DnsError::Internal("No queries attempted".to_string()),
         }))
     }
+}
+
+pub async fn recv_batch<T>(
+    rx: &tokio::sync::Mutex<tokio::sync::mpsc::Receiver<T>>,
+    batch: &mut Vec<T>,
+    max_batch: usize,
+) -> bool {
+    batch.clear();
+    if max_batch == 0 {
+        return false;
+    }
+    let mut guard = rx.lock().await;
+    let Some(first) = guard.recv().await else {
+        return false;
+    };
+    batch.push(first);
+    while batch.len() < max_batch {
+        match guard.try_recv() {
+            Ok(item) => batch.push(item),
+            Err(_) => break,
+        }
+    }
+    drop(guard);
+    true
 }
 
 fn format_query_result_line(

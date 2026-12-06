@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    fmt::Write as _,
     io::{self, IsTerminal},
     net::SocketAddr,
     path::PathBuf,
@@ -14,7 +15,7 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::ProgressBar;
 use rand::RngExt;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::{
     dns::{
@@ -30,7 +31,9 @@ use crate::{
         logger, wordlist,
     },
     log_error, log_info, log_question, log_warn,
-    modes::shared_state::{LookupContext, QueryPlan, print_query_error, print_query_result},
+    modes::shared_state::{
+        LookupContext, QueryPlan, print_query_error, print_query_result, recv_batch,
+    },
     timing::delay::Delay,
 };
 
@@ -384,7 +387,10 @@ fn collect_mutation_candidates(
             if mutations.len() >= MAX_MUTATIONS_PER_ROUND {
                 return mutations;
             }
-            if is_valid_subdomain_candidate(&mutated, target_len) && seen.insert(mutated.clone()) {
+            if is_valid_subdomain_candidate(&mutated, target_len)
+                && !seen.contains(&mutated)
+                && seen.insert(mutated.clone())
+            {
                 mutations.push(mutated);
             }
         }
@@ -449,28 +455,61 @@ async fn run_worker_pool(
     config: &WorkerRunConfig<'_>,
     state: &mut WorkerRunState<'_>,
 ) -> Vec<String> {
-    let (result_tx, mut result_rx) = mpsc::channel(config.buffer_size);
-    let semaphore = Arc::new(Semaphore::new(config.slot_limit));
-    let feeder_ctx = config.shared_context.clone();
-    let feeder_interrupted = Arc::clone(config.interrupted);
+    const WORKER_BATCH_SIZE: usize = 8;
 
-    tokio::spawn(async move {
-        while let Some(subdomain) = work_rx.recv().await {
-            if feeder_interrupted.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                break;
-            };
-            let ctx = feeder_ctx.clone();
-            let task_tx = result_tx.clone();
-            tokio::spawn(async move {
-                let outcome = resolve_subdomain(ctx.as_ref(), &subdomain).await;
-                let _ = task_tx.send(outcome).await;
-                drop(permit);
-            });
+    let Some(first_item) = work_rx.recv().await else {
+        return Vec::new();
+    };
+    if config.interrupted.load(Ordering::SeqCst) {
+        if !config.cmd_args.quiet {
+            logger::clear_line();
+            log_warn!("Interrupted by user");
         }
-    });
+        return Vec::new();
+    }
+
+    let (result_tx, mut result_rx) = mpsc::channel(config.buffer_size);
+    let pool_cap = config.shared_context.lookup.resolver_pool_capacity();
+    let worker_count = config.slot_limit.min(pool_cap.max(1)).max(1);
+    let shared_rx = Arc::new(Mutex::new(work_rx));
+    let mut first_pending = Some(first_item);
+
+    for _ in 0..worker_count {
+        let rx = Arc::clone(&shared_rx);
+        let ctx = config.shared_context.clone();
+        let task_tx = result_tx.clone();
+        let worker_interrupted = Arc::clone(config.interrupted);
+        let initial = first_pending.take();
+
+        tokio::spawn(async move {
+            let mut fqdn_buf = String::with_capacity(ctx.target.len() + 64);
+            let mut batch = Vec::with_capacity(WORKER_BATCH_SIZE);
+
+            if let Some(subdomain) = initial {
+                if worker_interrupted.load(Ordering::SeqCst) {
+                    return;
+                }
+                let outcome = resolve_subdomain(ctx.as_ref(), subdomain, &mut fqdn_buf).await;
+                if task_tx.send(outcome).await.is_err() {
+                    return;
+                }
+            }
+
+            while recv_batch(&rx, &mut batch, WORKER_BATCH_SIZE).await {
+                batch.reverse();
+                while let Some(subdomain) = batch.pop() {
+                    if worker_interrupted.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let outcome = resolve_subdomain(ctx.as_ref(), subdomain, &mut fqdn_buf).await;
+                    if task_tx.send(outcome).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    drop(result_tx);
 
     collect_worker_outcomes(&mut result_rx, config, state).await
 }
@@ -567,16 +606,79 @@ async fn collect_worker_outcomes(
     discovered
 }
 
-async fn resolve_subdomain(ctx: &SubdomainContext, subdomain: &str) -> SubdomainResult {
-    let fqdn = format!("{subdomain}.{}", ctx.target);
+async fn resolve_subdomain(
+    ctx: &SubdomainContext,
+    subdomain: String,
+    fqdn_buf: &mut String,
+) -> SubdomainResult {
+    fqdn_buf.clear();
+    let _ = write!(fqdn_buf, "{subdomain}.{}", ctx.target);
     match ctx
         .lookup
-        .execute_plan(&fqdn, ctx.wildcard_records.as_ref())
+        .execute_plan(fqdn_buf, ctx.wildcard_records.as_ref())
         .await
     {
-        Ok((resolver, records)) => Ok((subdomain.to_string(), resolver, records)),
-        Err(failure) => Err((subdomain.to_string(), failure.resolver, failure.error)),
+        Ok((resolver, records)) => Ok((subdomain, resolver, records)),
+        Err(failure) => Err((subdomain, failure.resolver, failure.error)),
     }
+}
+
+fn spawn_retry_workers(
+    failed_subdomains: Vec<String>,
+    retry_context: &Arc<SubdomainContext>,
+    retry_concurrency: usize,
+    interrupt: &Arc<AtomicBool>,
+) -> mpsc::Receiver<SubdomainResult> {
+    const RETRY_BATCH_SIZE: usize = 4;
+
+    if failed_subdomains.is_empty() {
+        let (_tx, rx) = mpsc::channel(1);
+        return rx;
+    }
+
+    let worker_count = retry_concurrency.min(failed_subdomains.len().max(1)).max(1);
+    let result_cap = retry_concurrency.saturating_mul(2).clamp(4, 128);
+    let (retry_tx, retry_rx) = mpsc::channel(result_cap);
+    let work_cap = worker_count.saturating_mul(2).clamp(4, 128);
+    let (work_tx, work_rx) = mpsc::channel(work_cap);
+
+    let feeder_interrupted = Arc::clone(interrupt);
+    tokio::spawn(async move {
+        for subdomain in failed_subdomains {
+            if feeder_interrupted.load(Ordering::SeqCst) || work_tx.send(subdomain).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let shared_rx = Arc::new(Mutex::new(work_rx));
+    for _ in 0..worker_count {
+        let rx = Arc::clone(&shared_rx);
+        let ctx = Arc::clone(retry_context);
+        let task_tx = retry_tx.clone();
+        let worker_interrupted = Arc::clone(interrupt);
+
+        tokio::spawn(async move {
+            let mut fqdn_buf = String::with_capacity(ctx.target.len() + 64);
+            let mut batch = Vec::with_capacity(RETRY_BATCH_SIZE);
+
+            while recv_batch(&rx, &mut batch, RETRY_BATCH_SIZE).await {
+                batch.reverse();
+                while let Some(subdomain) = batch.pop() {
+                    if worker_interrupted.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let outcome = resolve_subdomain(ctx.as_ref(), subdomain, &mut fqdn_buf).await;
+                    if task_tx.send(outcome).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    drop(retry_tx);
+
+    retry_rx
 }
 
 async fn process_failed_subdomains(
@@ -625,28 +727,12 @@ async fn process_failed_subdomains(
         .unwrap_or_else(|| crate::cpu::count().saturating_sub(1).max(1))
         .clamp(1, cli::MAX_THREADS);
     let retry_concurrency = num_threads.saturating_mul(4).clamp(4, 64);
-    let retry_semaphore = Arc::new(Semaphore::new(retry_concurrency));
-    let (retry_tx, mut retry_rx) = mpsc::channel(retry_concurrency * 2);
-
-    let feeder_interrupted = Arc::clone(interrupt);
-    let feeder_ctx = retry_context.clone();
-    tokio::spawn(async move {
-        for subdomain in failed_subdomains {
-            if feeder_interrupted.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(permit) = retry_semaphore.clone().acquire_owned().await else {
-                break;
-            };
-            let ctx = feeder_ctx.clone();
-            let task_tx = retry_tx.clone();
-            tokio::spawn(async move {
-                let outcome = resolve_subdomain(ctx.as_ref(), &subdomain).await;
-                let _ = task_tx.send(outcome).await;
-                drop(permit);
-            });
-        }
-    });
+    let mut retry_rx = spawn_retry_workers(
+        failed_subdomains,
+        &retry_context,
+        retry_concurrency,
+        interrupt,
+    );
 
     let mut found_count = 0;
     while let Some(result) = retry_rx.recv().await {

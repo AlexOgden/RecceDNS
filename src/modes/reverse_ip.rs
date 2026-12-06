@@ -12,7 +12,7 @@ use anyhow::Result;
 use colored::Colorize;
 use indicatif::ProgressBar;
 use thiserror::Error;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::{
     dns::{
@@ -28,7 +28,8 @@ use crate::{
         logger,
     },
     log_error, log_info, log_success, log_warn,
-    modes::shared_state::{LookupContext, QueryFailure, QueryPlan},
+    modes::shared_state::{LookupContext, QueryFailure, QueryPlan, recv_batch},
+    network::util::{ipv4_to_ptr, ipv6_to_ptr},
 };
 
 const MAX_IPV4_RANGE_LEN: u64 = 1 << 24;
@@ -50,7 +51,7 @@ struct PtrCollectionState {
 
 pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]) -> Result<()> {
     let interrupted = interrupt::initialize_interrupt_handler()?;
-    let target_ips = parse_ip(&cmd_args.target)?;
+    let target_ips = parse_ip_targets(&cmd_args.target)?;
     let total_ips = u64::try_from(target_ips.len()).unwrap_or(u64::MAX);
 
     if !cmd_args.quiet {
@@ -78,17 +79,19 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
         &cmd_args.transport_protocol,
     ));
     let query_plan = QueryPlan::new(&[QueryType::PTR]);
-    let lookup_ctx = LookupContext::new(
-        async_resolver.clone(),
-        resolver_pool,
-        cmd_args.transport_protocol.clone(),
-        cmd_args.delay.clone(),
-        query_plan,
-        !cmd_args.no_recursion,
-    )
-    .with_retries(usize::from(!cmd_args.no_retry));
+    let lookup_ctx = Arc::new(
+        LookupContext::new(
+            async_resolver.clone(),
+            resolver_pool,
+            cmd_args.transport_protocol.clone(),
+            cmd_args.delay.clone(),
+            query_plan,
+            !cmd_args.no_recursion,
+        )
+        .with_retries(usize::from(!cmd_args.no_retry)),
+    );
 
-    let rx = spawn_ptr_workers(target_ips, lookup_ctx, slot_limit, &interrupted);
+    let rx = spawn_ptr_workers(target_ips, &lookup_ctx, slot_limit, &interrupted);
     let state =
         collect_ptr_results(rx, cmd_args, total_ips, progress_bar.as_ref(), &interrupted).await;
 
@@ -120,36 +123,65 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
 }
 
 fn spawn_ptr_workers(
-    target_ips: Vec<IpAddr>,
-    lookup_ctx: LookupContext,
+    target_ips: IpTargets,
+    lookup_ctx: &Arc<LookupContext>,
     slot_limit: usize,
     interrupted: &Arc<AtomicBool>,
 ) -> mpsc::Receiver<PtrQueryOutcome> {
+    const WORKER_BATCH_SIZE: usize = 8;
+
+    if target_ips.is_empty() {
+        let (_tx, rx) = mpsc::channel(1);
+        return rx;
+    }
+
+    let target_count = target_ips.len();
+    let pool_cap = lookup_ctx.resolver_pool_capacity();
+    let worker_count = slot_limit.min(pool_cap.max(1)).min(target_count).max(1);
     let channel_cap = slot_limit.saturating_mul(2).clamp(32, 2048);
     let (tx, rx) = mpsc::channel(channel_cap);
-    let semaphore = Arc::new(Semaphore::new(slot_limit));
-    let feeder_interrupted = Arc::clone(interrupted);
+    let work_cap = worker_count.saturating_mul(2).clamp(32, 2048);
+    let (work_tx, work_rx) = mpsc::channel(work_cap);
 
+    let feeder_interrupted = Arc::clone(interrupted);
     tokio::spawn(async move {
         for ip in target_ips {
-            if feeder_interrupted.load(Ordering::SeqCst) {
+            if feeder_interrupted.load(Ordering::SeqCst) || work_tx.send(ip).await.is_err() {
                 break;
             }
-            let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                break;
-            };
-            let ctx = lookup_ctx.clone();
-            let task_tx = tx.clone();
-            tokio::spawn(async move {
-                let ip_str = ip.to_string();
-                let start = Instant::now();
-                let result = ctx.execute_query(&ip_str, QueryType::PTR).await;
-                let elapsed = start.elapsed();
-                let _ = task_tx.send((ip, result, elapsed)).await;
-                drop(permit);
-            });
         }
     });
+
+    let shared_rx = Arc::new(Mutex::new(work_rx));
+    for _ in 0..worker_count {
+        let work = Arc::clone(&shared_rx);
+        let ctx = Arc::clone(lookup_ctx);
+        let task_tx = tx.clone();
+        let worker_interrupted = Arc::clone(interrupted);
+
+        tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(WORKER_BATCH_SIZE);
+            while recv_batch(&work, &mut batch, WORKER_BATCH_SIZE).await {
+                batch.reverse();
+                while let Some(ip) = batch.pop() {
+                    if worker_interrupted.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let ptr_name = match ip {
+                        IpAddr::V4(v4) => ipv4_to_ptr(v4),
+                        IpAddr::V6(v6) => ipv6_to_ptr(&v6),
+                    };
+                    let start = Instant::now();
+                    let result = ctx.execute_query(&ptr_name, QueryType::PTR).await;
+                    let elapsed = start.elapsed();
+                    if task_tx.send((ip, result, elapsed)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    drop(tx);
 
     rx
 }
@@ -327,23 +359,129 @@ pub enum ParseIpError {
     RangeTooLarge,
 }
 
-fn parse_ip(ip: &str) -> Result<Vec<IpAddr>, ParseIpError> {
-    if let Some((start, end)) = ip.split_once('-') {
-        expand_ip_range(start.trim(), end.trim())
-    } else if let Some((ip_str, cidr_str)) = ip.split_once('/') {
-        expand_cidr(ip_str.trim(), cidr_str.trim())
-    } else if ip.contains(',') {
-        ip.split(',')
-            .map(|ip| ip.trim().parse())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ParseIpError::InvalidIp)
-    } else {
-        let ip = ip.trim().parse().map_err(|_| ParseIpError::InvalidIp)?;
-        Ok(vec![ip])
+enum IpTargets {
+    Single(Option<IpAddr>),
+    RangeV4 {
+        current: u32,
+        end: u32,
+        exhausted: bool,
+    },
+    RangeV6 {
+        current: u128,
+        end: u128,
+        exhausted: bool,
+    },
+    List(std::vec::IntoIter<IpAddr>),
+}
+
+impl IpTargets {
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Single(item) => usize::from(item.is_some()),
+            Self::RangeV4 {
+                current,
+                end,
+                exhausted,
+            } => {
+                if *exhausted {
+                    0
+                } else {
+                    usize::try_from(u64::from(*end - *current) + 1).unwrap_or(usize::MAX)
+                }
+            }
+            Self::RangeV6 {
+                current,
+                end,
+                exhausted,
+            } => {
+                if *exhausted {
+                    0
+                } else {
+                    usize::try_from((*end - *current).saturating_add(1)).unwrap_or(usize::MAX)
+                }
+            }
+            Self::List(iter) => iter.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.remaining() == 0
     }
 }
 
-fn expand_cidr(ip_str: &str, cidr_str: &str) -> Result<Vec<IpAddr>, ParseIpError> {
+impl Iterator for IpTargets {
+    type Item = IpAddr;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(item) => item.take(),
+            Self::RangeV4 {
+                current,
+                end,
+                exhausted,
+            } => {
+                if *exhausted {
+                    return None;
+                }
+                let addr = IpAddr::V4(Ipv4Addr::from(*current));
+                if *current == *end {
+                    *exhausted = true;
+                } else {
+                    *current += 1;
+                }
+                Some(addr)
+            }
+            Self::RangeV6 {
+                current,
+                end,
+                exhausted,
+            } => {
+                if *exhausted {
+                    return None;
+                }
+                let addr = IpAddr::V6(Ipv6Addr::from(current.to_be_bytes()));
+                if *current == *end {
+                    *exhausted = true;
+                } else {
+                    *current += 1;
+                }
+                Some(addr)
+            }
+            Self::List(iter) => iter.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.remaining();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for IpTargets {
+    fn len(&self) -> usize {
+        self.remaining()
+    }
+}
+
+fn parse_ip_targets(ip: &str) -> Result<IpTargets, ParseIpError> {
+    if let Some((start, end)) = ip.split_once('-') {
+        expand_ip_range_targets(start.trim(), end.trim())
+    } else if let Some((ip_str, cidr_str)) = ip.split_once('/') {
+        expand_cidr_targets(ip_str.trim(), cidr_str.trim())
+    } else if ip.contains(',') {
+        let ips = ip
+            .split(',')
+            .map(|part| part.trim().parse())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ParseIpError::InvalidIp)?;
+        Ok(IpTargets::List(ips.into_iter()))
+    } else {
+        let parsed = ip.trim().parse().map_err(|_| ParseIpError::InvalidIp)?;
+        Ok(IpTargets::Single(Some(parsed)))
+    }
+}
+
+fn expand_cidr_targets(ip_str: &str, cidr_str: &str) -> Result<IpTargets, ParseIpError> {
     let cidr: u8 = cidr_str.parse().map_err(|_| ParseIpError::InvalidCidr)?;
     let ip: IpAddr = ip_str.parse().map_err(|_| ParseIpError::InvalidIp)?;
 
@@ -352,47 +490,40 @@ fn expand_cidr(ip_str: &str, cidr_str: &str) -> Result<Vec<IpAddr>, ParseIpError
             if cidr > 32 {
                 return Err(ParseIpError::CidrOutOfRangeV4);
             }
-            let mask = if cidr == 0 {
-                0
-            } else {
-                u32::MAX << (32 - cidr)
-            };
-            let ip_num = u32::from(ipv4) & mask;
             let range = 32 - cidr;
             if range > 24 {
                 return Err(ParseIpError::CidrPrefixTooSmall);
             }
-            let count = 2u32.pow(range.into());
-            let mut ips = Vec::with_capacity(usize::try_from(count).unwrap_or(usize::MAX));
-            ips.extend((0..count).map(|i| IpAddr::V4(Ipv4Addr::from(ip_num + i))));
-            Ok(ips)
+            let mask = if cidr == 0 { 0 } else { u32::MAX << range };
+            let start = u32::from(ipv4) & mask;
+            let host_max = (1u32 << range) - 1;
+            Ok(IpTargets::RangeV4 {
+                current: start,
+                end: start | host_max,
+                exhausted: false,
+            })
         }
         IpAddr::V6(ipv6) => {
             if cidr > 128 {
                 return Err(ParseIpError::CidrOutOfRangeV6);
             }
-            let mask = if cidr == 0 {
-                0
-            } else {
-                u128::MAX << (128 - cidr)
-            };
-            let ip_num = u128::from_be_bytes(ipv6.octets()) & mask;
             let range = 128 - cidr;
             if range > 16 {
                 return Err(ParseIpError::CidrPrefixTooSmall);
             }
-            let count = 2u128.pow(range.into());
-            let mut ips = Vec::with_capacity(usize::try_from(count).unwrap_or(usize::MAX));
-            ips.extend((0..count).map(|i| {
-                let addr = ip_num + i;
-                IpAddr::V6(Ipv6Addr::from(addr.to_be_bytes()))
-            }));
-            Ok(ips)
+            let mask = if cidr == 0 { 0 } else { u128::MAX << range };
+            let start = u128::from_be_bytes(ipv6.octets()) & mask;
+            let host_max = (1u128 << range) - 1;
+            Ok(IpTargets::RangeV6 {
+                current: start,
+                end: start | host_max,
+                exhausted: false,
+            })
         }
     }
 }
 
-fn expand_ip_range(start: &str, end: &str) -> Result<Vec<IpAddr>, ParseIpError> {
+fn expand_ip_range_targets(start: &str, end: &str) -> Result<IpTargets, ParseIpError> {
     let start_ip: IpAddr = start.parse().map_err(|_| ParseIpError::InvalidIp)?;
     let end_ip: IpAddr = end.parse().map_err(|_| ParseIpError::InvalidIp)?;
 
@@ -407,10 +538,11 @@ fn expand_ip_range(start: &str, end: &str) -> Result<Vec<IpAddr>, ParseIpError> 
             if diff >= MAX_IPV4_RANGE_LEN {
                 return Err(ParseIpError::RangeTooLarge);
             }
-            let count = usize::try_from(diff + 1).unwrap_or(usize::MAX);
-            let mut ips = Vec::with_capacity(count);
-            ips.extend((start_num..=end_num).map(|num| IpAddr::V4(Ipv4Addr::from(num))));
-            Ok(ips)
+            Ok(IpTargets::RangeV4 {
+                current: start_num,
+                end: end_num,
+                exhausted: false,
+            })
         }
         (IpAddr::V6(start_v6), IpAddr::V6(end_v6)) => {
             let start_num = u128::from_be_bytes(start_v6.octets());
@@ -422,15 +554,29 @@ fn expand_ip_range(start: &str, end: &str) -> Result<Vec<IpAddr>, ParseIpError> 
             if diff >= MAX_IPV6_RANGE_LEN {
                 return Err(ParseIpError::RangeTooLarge);
             }
-            let count = usize::try_from(diff + 1).unwrap_or(usize::MAX);
-            let mut ips = Vec::with_capacity(count);
-            ips.extend(
-                (start_num..=end_num).map(|num| IpAddr::V6(Ipv6Addr::from(num.to_be_bytes()))),
-            );
-            Ok(ips)
+            Ok(IpTargets::RangeV6 {
+                current: start_num,
+                end: end_num,
+                exhausted: false,
+            })
         }
         _ => Err(ParseIpError::InvalidRange),
     }
+}
+
+#[cfg(test)]
+fn parse_ip(ip: &str) -> Result<Vec<IpAddr>, ParseIpError> {
+    parse_ip_targets(ip).map(Iterator::collect)
+}
+
+#[cfg(test)]
+fn expand_cidr(ip_str: &str, cidr_str: &str) -> Result<Vec<IpAddr>, ParseIpError> {
+    expand_cidr_targets(ip_str, cidr_str).map(Iterator::collect)
+}
+
+#[cfg(test)]
+fn expand_ip_range(start: &str, end: &str) -> Result<Vec<IpAddr>, ParseIpError> {
+    expand_ip_range_targets(start, end).map(Iterator::collect)
 }
 
 #[cfg(test)]
@@ -669,5 +815,53 @@ mod tests {
         assert_eq!(state.found_count, 0);
         assert_eq!(state.processed_count, 1);
         assert!(state.results_output.unwrap().results.is_empty());
+    }
+
+    #[test]
+    fn test_ip_targets_lazy_len_and_boundary_iteration() {
+        let mut slash8 = parse_ip_targets("10.0.0.0/8").unwrap();
+        assert_eq!(slash8.len(), 16_777_216);
+        assert_eq!(slash8.size_hint(), (16_777_216, Some(16_777_216)));
+        assert_eq!(slash8.next(), Some("10.0.0.0".parse().unwrap()));
+        assert_eq!(slash8.len(), 16_777_215);
+
+        let v4_max: Vec<IpAddr> = parse_ip_targets("255.255.255.254-255.255.255.255")
+            .unwrap()
+            .collect();
+        assert_eq!(
+            v4_max,
+            vec![
+                "255.255.255.254".parse::<IpAddr>().unwrap(),
+                "255.255.255.255".parse::<IpAddr>().unwrap(),
+            ]
+        );
+
+        let v6_max: Vec<IpAddr> = parse_ip_targets(
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        )
+        .unwrap()
+        .collect();
+        assert_eq!(
+            v6_max,
+            vec![
+                "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"
+                    .parse::<IpAddr>()
+                    .unwrap(),
+                "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+                    .parse::<IpAddr>()
+                    .unwrap(),
+            ]
+        );
+
+        let list = parse_ip_targets("192.0.2.1, 2001:db8::1").unwrap();
+        assert_eq!(list.len(), 2);
+        let collected: Vec<IpAddr> = list.collect();
+        assert_eq!(
+            collected,
+            vec![
+                "192.0.2.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
     }
 }
