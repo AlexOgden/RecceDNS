@@ -300,12 +300,13 @@ async fn append_ns_ips(
         {
             Ok(ip_records) => {
                 for ip_record in ip_records.answers {
-                    result.push(' ');
                     match ip_record.data {
                         RData::A(a_rec) => {
+                            result.push(' ');
                             result.push_str(&format_response("A", &a_rec.to_string()));
                         }
                         RData::AAAA(aaaa_rec) => {
+                            result.push(' ');
                             result.push_str(&format_response("AAAA", &aaaa_rec.to_string()));
                         }
                         _ => {}
@@ -317,7 +318,8 @@ async fn append_ns_ips(
                 if cmd_args.verbose && !cmd_args.no_print_errors {
                     let err_text = err.to_string();
                     log_error!(format!(
-                        "NS {ns_domain} {query_type} lookup failed: {}",
+                        "NS {} {query_type} lookup failed: {}",
+                        logger::sanitize_terminal(ns_domain),
                         logger::sanitize_terminal(&err_text)
                     ));
                 }

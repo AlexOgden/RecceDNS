@@ -53,22 +53,23 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
     let target_ips = parse_ip(&cmd_args.target)?;
     let total_ips = u64::try_from(target_ips.len()).unwrap_or(u64::MAX);
 
-    let progress_bar = (!cmd_args.quiet).then(|| {
-        let pb = cli::setup_progress_bar(total_ips);
-        pb.set_message("Performing reverse PTR lookup...");
-        pb
-    });
     if !cmd_args.quiet {
         log_info!(format!(
             "Performing reverse PTR lookup for {} IP addresses\n",
             target_ips.len()
         ));
     }
+    let progress_bar = (!cmd_args.quiet).then(|| {
+        let pb = cli::setup_progress_bar(total_ips);
+        pb.set_message("Performing reverse PTR lookup...");
+        pb
+    });
 
     let num_threads = cmd_args
         .threads
-        .unwrap_or_else(|| crate::cpu::count().saturating_sub(1).max(1));
-    let slot_limit = num_threads.saturating_mul(16).clamp(num_threads, 1024);
+        .unwrap_or_else(|| crate::cpu::count().saturating_sub(1).max(1))
+        .clamp(1, cli::MAX_THREADS);
+    let slot_limit = num_threads.saturating_mul(16).clamp(1, 1024);
 
     let async_resolver = AsyncResolver::new(None).await?;
     let resolver_pool = Arc::new(ResolverPool::for_transport(
@@ -231,32 +232,46 @@ fn handle_ptr_outcome(
 
     match result {
         Ok((resolver, response)) => {
+            let ptr_answers: Vec<crate::dns::protocol::ResourceRecord> = response
+                .answers
+                .into_iter()
+                .filter(|answer| matches!(&answer.data, RData::PTR(_)))
+                .collect();
+            if ptr_answers.is_empty() {
+                if !cmd_args.quiet && cmd_args.verbose && !cmd_args.no_print_errors {
+                    let msg = if cmd_args.show_resolver {
+                        format!(
+                            "{ip} [resolver: {}] [No PTR record found]",
+                            resolver.to_string().magenta()
+                        )
+                    } else {
+                        format!("{ip} [No PTR record found]")
+                    };
+                    log_error!(msg);
+                }
+                return;
+            }
+
             if !cmd_args.quiet {
                 let mut msg = format!("{}", ip.to_string().bold());
                 if cmd_args.verbose || cmd_args.show_resolver {
                     let _ = write!(msg, " [resolver: {}]", resolver.to_string().magenta());
                 }
                 if !cmd_args.no_print_records {
-                    let ptr_records: Vec<String> = response
-                        .answers
+                    let ptr_records: Vec<String> = ptr_answers
                         .iter()
                         .filter_map(|answer| match &answer.data {
                             RData::PTR(ptr) => Some(logger::sanitize_terminal(ptr).into_owned()),
                             _ => None,
                         })
                         .collect();
-                    let display_record = if ptr_records.is_empty() {
-                        "No PTR record found".to_string()
-                    } else {
-                        ptr_records.join(", ")
-                    };
-                    let _ = write!(msg, " [{}]", display_record.cyan());
+                    let _ = write!(msg, " [{}]", ptr_records.join(", ").cyan());
                 }
                 log_success!(msg);
             }
 
             if let Some(output) = &mut state.results_output {
-                output.add_result(ip.to_string(), response.answers);
+                output.add_result(ip.to_string(), ptr_answers);
             }
             state.found_count += 1;
         }
@@ -323,7 +338,7 @@ fn parse_ip(ip: &str) -> Result<Vec<IpAddr>, ParseIpError> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| ParseIpError::InvalidIp)
     } else {
-        let ip = ip.parse().map_err(|_| ParseIpError::InvalidIp)?;
+        let ip = ip.trim().parse().map_err(|_| ParseIpError::InvalidIp)?;
         Ok(vec![ip])
     }
 }
@@ -608,5 +623,51 @@ mod tests {
         assert!(contents.contains("\"domain\": \"192.0.2.1\""));
         assert!(contents.contains("host1.example.com"));
         assert!(!contents.contains("\"domain\": \"192.0.2.2\""));
+    }
+
+    #[test]
+    fn test_handle_ptr_outcome_ignores_non_ptr_cname_answers() {
+        use clap::Parser;
+
+        let cmd_args = CommandArgs::parse_from([
+            "reccedns",
+            "-m",
+            "r",
+            "-t",
+            "192.0.2.1",
+            "-d",
+            "1.1.1.1",
+            "--quiet",
+            "--json",
+            "out.json",
+        ]);
+        let resolver: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let mut packet = DnsPacket::new();
+        packet.answers.push(crate::dns::protocol::ResourceRecord {
+            name: "1.2.0.192.in-addr.arpa".to_string(),
+            class: 1,
+            ttl: 60,
+            data: RData::CNAME("1.0-25.2.0.192.in-addr.arpa".to_string()),
+        });
+
+        let mut state = PtrCollectionState {
+            found_count: 0,
+            error_count: 0,
+            processed_count: 0,
+            total_query_ms: 0,
+            results_output: Some(RecceOutput::new("192.0.2.1".to_string())),
+        };
+
+        handle_ptr_outcome(
+            "192.0.2.1".parse().unwrap(),
+            Ok((resolver, packet)),
+            Duration::from_millis(5),
+            &cmd_args,
+            &mut state,
+        );
+
+        assert_eq!(state.found_count, 0);
+        assert_eq!(state.processed_count, 1);
+        assert!(state.results_output.unwrap().results.is_empty());
     }
 }
