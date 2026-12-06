@@ -279,7 +279,9 @@ impl ResourceRecord {
                     );
                     raw.extend_from_slice(buffer.read_slice(txt_len)?);
                 }
-                RData::TXT(String::from_utf8_lossy(&raw).into_owned())
+                let text = String::from_utf8(raw)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                RData::TXT(text)
             }
             QueryType::SOA => {
                 let mut mname = String::new();
@@ -291,7 +293,7 @@ impl ResourceRecord {
                 let retry = buffer.read_u32()?;
                 let expire = buffer.read_u32()?;
                 let minimum = buffer.read_u32()?;
-                RData::SOA {
+                RData::SOA(Box::new(SoaData {
                     mname,
                     rname,
                     serial,
@@ -299,7 +301,7 @@ impl ResourceRecord {
                     retry,
                     expire,
                     minimum,
-                }
+                }))
             }
             QueryType::SRV => {
                 let priority = buffer.read_u16()?;
@@ -396,22 +398,14 @@ impl ResourceRecord {
                     }
                 }
             }
-            RData::SOA {
-                mname,
-                rname,
-                serial,
-                refresh,
-                retry,
-                expire,
-                minimum,
-            } => {
-                buffer.write_qname(mname)?;
-                buffer.write_qname(rname)?;
-                buffer.write_u32(*serial)?;
-                buffer.write_u32(*refresh)?;
-                buffer.write_u32(*retry)?;
-                buffer.write_u32(*expire)?;
-                buffer.write_u32(*minimum)?;
+            RData::SOA(soa) => {
+                buffer.write_qname(&soa.mname)?;
+                buffer.write_qname(&soa.rname)?;
+                buffer.write_u32(soa.serial)?;
+                buffer.write_u32(soa.refresh)?;
+                buffer.write_u32(soa.retry)?;
+                buffer.write_u32(soa.expire)?;
+                buffer.write_u32(soa.minimum)?;
             }
             RData::SRV {
                 priority,
@@ -457,6 +451,17 @@ impl ResourceRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Hash)]
+pub struct SoaData {
+    pub mname: String,
+    pub rname: String,
+    pub serial: u32,
+    pub refresh: u32,
+    pub retry: u32,
+    pub expire: u32,
+    pub minimum: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Hash)]
 pub enum RData {
     A(Ipv4Addr),
     AAAA(Ipv6Addr),
@@ -468,15 +473,7 @@ pub enum RData {
     },
     TXT(String),
     PTR(String),
-    SOA {
-        mname: String,
-        rname: String,
-        serial: u32,
-        refresh: u32,
-        retry: u32,
-        expire: u32,
-        minimum: u32,
-    },
+    SOA(Box<SoaData>),
     SRV {
         priority: u16,
         weight: u16,
@@ -552,13 +549,15 @@ impl DnsPacket {
         }
     }
 
-    pub fn from_buffer(buffer: &mut PacketBuffer) -> Result<Self, DnsError> {
+    pub fn from_buffer_answers_only(buffer: &mut PacketBuffer) -> Result<Self, DnsError> {
         let mut result = Self::new();
         result
             .header
             .read(buffer)
             .map_err(|_| DnsError::ProtocolData("Failed to read DNS header".to_owned()))?;
 
+        let q_cap = usize::from(result.header.questions).min(16);
+        result.questions.reserve(q_cap);
         for _ in 0..result.header.questions {
             let mut question = DnsQuestion::new(String::new(), QueryType::ANY);
             question
@@ -567,17 +566,28 @@ impl DnsPacket {
             result.questions.push(question);
         }
 
-        // Fast-path: On non-NOERROR responses (e.g. NXDOMAIN), skip parsing answers,
-        // authorities (e.g. SOA records), and resources after validating questions.
         if result.header.rescode != ResultCode::NOERROR {
             return Ok(result);
         }
 
+        let a_cap = usize::from(result.header.answers).min(64);
+        result.answers.reserve(a_cap);
         for _ in 0..result.header.answers {
             let rec = ResourceRecord::read(buffer)
                 .map_err(|_| DnsError::ProtocolData("Failed to read DNS answer".to_owned()))?;
             result.answers.push(rec);
         }
+
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub fn from_buffer(buffer: &mut PacketBuffer) -> Result<Self, DnsError> {
+        let mut result = Self::from_buffer_answers_only(buffer)?;
+        if result.header.rescode != ResultCode::NOERROR {
+            return Ok(result);
+        }
+
         for _ in 0..result.header.authoritative_entries {
             let rec = ResourceRecord::read(buffer).map_err(|_| {
                 DnsError::ProtocolData("Failed to read DNS authoritative entry".to_owned())
@@ -769,7 +779,7 @@ mod tests {
             name: "example.com".to_string(),
             class: 1,
             ttl: 3600,
-            data: RData::SOA {
+            data: RData::SOA(Box::new(SoaData {
                 mname: "ns1.example.com".to_string(),
                 rname: "hostmaster.example.com".to_string(),
                 serial: 2_026_100_301,
@@ -777,7 +787,7 @@ mod tests {
                 retry: 3600,
                 expire: 1_209_600,
                 minimum: 3600,
-            },
+            })),
         });
 
         packet.write(&mut buffer).unwrap();
@@ -920,7 +930,7 @@ mod tests {
             name: "example.com".to_string(),
             class: 1,
             ttl: 3600,
-            data: RData::SOA {
+            data: RData::SOA(Box::new(SoaData {
                 mname: "ns1.example.com".to_string(),
                 rname: "admin.example.com".to_string(),
                 serial: 2_021_041_501,
@@ -928,7 +938,7 @@ mod tests {
                 retry: 1800,
                 expire: 1_209_600,
                 minimum: 3600,
-            },
+            })),
         };
 
         record.write(&mut buffer).unwrap();
@@ -1097,5 +1107,51 @@ mod tests {
         buffer.set_pos(0).unwrap();
 
         assert!(ResourceRecord::read(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn test_rdata_size_boxed_soa_and_answers_only_parser() {
+        assert!(
+            std::mem::size_of::<RData>() <= 40,
+            "Expected boxed RData::SOA to keep RData <= 40B, got {}",
+            std::mem::size_of::<RData>()
+        );
+
+        let mut buffer = PacketBuffer::with_capacity(1024).unwrap();
+        let mut packet = DnsPacket::new();
+        packet.header.id = 77;
+        packet
+            .questions
+            .push(DnsQuestion::new("example.com".to_string(), QueryType::A));
+        packet.answers.push(ResourceRecord {
+            name: "example.com".to_string(),
+            class: 1,
+            ttl: 300,
+            data: RData::A(Ipv4Addr::new(1, 1, 1, 1)),
+        });
+        packet.authorities.push(ResourceRecord {
+            name: "example.com".to_string(),
+            class: 1,
+            ttl: 300,
+            data: RData::NS("ns1.example.com".to_string()),
+        });
+        packet.resources.push(ResourceRecord {
+            name: String::new(),
+            class: 4096,
+            ttl: 0,
+            data: RData::Unknown {
+                qtype: 41,
+                data_len: 0,
+            },
+        });
+
+        packet.write(&mut buffer).unwrap();
+        let mut read_buf = PacketBuffer::from_slice(buffer.get_buffer_to_pos()).unwrap();
+        let parsed = DnsPacket::from_buffer_answers_only(&mut read_buf).unwrap();
+
+        assert_eq!(parsed.questions.len(), 1);
+        assert_eq!(parsed.answers.len(), 1);
+        assert_eq!(parsed.authorities, []);
+        assert_eq!(parsed.resources, []);
     }
 }

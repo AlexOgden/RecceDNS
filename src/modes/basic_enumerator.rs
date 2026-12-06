@@ -253,18 +253,15 @@ async fn format_record_data(
             "[{query_type_formatted} {preference} {}]",
             logger::sanitize_terminal(exchange)
         )),
-        RData::SOA {
-            mname,
-            rname,
-            serial,
-            refresh,
-            retry,
-            expire,
-            minimum,
-        } => Some(format!(
-            "[{query_type_formatted} {} {} {serial} {refresh} {retry} {expire} {minimum}]",
-            logger::sanitize_terminal(mname),
-            logger::sanitize_terminal(rname)
+        RData::SOA(soa) => Some(format!(
+            "[{query_type_formatted} {} {} {} {} {} {} {}]",
+            logger::sanitize_terminal(&soa.mname),
+            logger::sanitize_terminal(&soa.rname),
+            soa.serial,
+            soa.refresh,
+            soa.retry,
+            soa.expire,
+            soa.minimum
         )),
         RData::SRV {
             priority,

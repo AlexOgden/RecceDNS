@@ -1,8 +1,11 @@
 use rand::RngExt;
+use std::cell::RefCell;
+#[cfg(test)]
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::DEFAULT_DNS_PORT;
@@ -12,6 +15,12 @@ pub const DEFAULT_RESOLVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
     Ipv4Addr::new(1, 1, 1, 1),
     DEFAULT_DNS_PORT,
 ));
+
+static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static SWRR_STATE: RefCell<(u64, Vec<i64>)> = const { RefCell::new((0, Vec::new())) };
+}
 
 /// Stack-allocated buffer that dynamically spills to heap if capacity exceeds `N`.
 /// Avoids heap allocations on hot paths for pools with <= `N` resolvers.
@@ -81,6 +90,7 @@ impl<T: Copy + Default, const N: usize> SmallList<T, N> {
     }
 }
 
+#[repr(align(64))]
 #[derive(Debug)]
 pub struct ResolverEntry {
     pub addr: SocketAddr,
@@ -88,12 +98,9 @@ pub struct ResolverEntry {
     pub in_flight: AtomicUsize,
     pub max_in_flight: AtomicUsize,
     pub ewma_latency_us: AtomicU64,
-    pub successes: AtomicU64,
-    pub failures: AtomicU64,
     pub consecutive_failures: AtomicUsize,
     pub cooldown_count: AtomicUsize,
     pub disabled_until_ms: AtomicU64,
-    pub current_weight: AtomicI64,
     pub last_dispatch_us: AtomicU64,
     pub in_flight_semaphore: Arc<tokio::sync::Semaphore>,
 }
@@ -108,12 +115,9 @@ impl ResolverEntry {
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(cap),
             ewma_latency_us: AtomicU64::new(0),
-            successes: AtomicU64::new(0),
-            failures: AtomicU64::new(0),
             consecutive_failures: AtomicUsize::new(0),
             cooldown_count: AtomicUsize::new(0),
             disabled_until_ms: AtomicU64::new(0),
-            current_weight: AtomicI64::new(0),
             last_dispatch_us: AtomicU64::new(0),
             in_flight_semaphore: Arc::new(tokio::sync::Semaphore::new(cap)),
         }
@@ -133,7 +137,6 @@ impl ResolverEntry {
 
     pub fn disable(&self, until_ms: u64) {
         self.disabled_until_ms.store(until_ms, Ordering::Release);
-        self.current_weight.store(0, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -166,11 +169,16 @@ impl ResolverEntry {
     }
 
     pub fn record_success(&self, latency: Duration) {
-        self.successes.fetch_add(1, Ordering::Relaxed);
-        self.consecutive_failures.store(0, Ordering::Relaxed);
-        self.cooldown_count.store(0, Ordering::Relaxed);
+        if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
+            self.consecutive_failures.store(0, Ordering::Relaxed);
+        }
+        if self.cooldown_count.load(Ordering::Relaxed) != 0 {
+            self.cooldown_count.store(0, Ordering::Relaxed);
+        }
 
-        let lat_us = u64::try_from(latency.as_micros()).unwrap_or(u64::MAX);
+        let lat_us = u64::try_from(latency.as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let _ = self
             .ewma_latency_us
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -189,8 +197,6 @@ impl ResolverEntry {
     }
 
     pub fn record_failure(&self, threshold: usize) -> Option<usize> {
-        self.failures.fetch_add(1, Ordering::Relaxed);
-
         let _ =
             self.ewma_success_permille
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -249,10 +255,11 @@ impl Drop for ResolverPermit {
 
 #[derive(Debug)]
 struct ResolverPoolInner {
+    pool_id: u64,
     entries: Box<[Arc<ResolverEntry>]>,
+    #[cfg(test)]
     addr_to_index: HashMap<SocketAddr, usize>,
     disable_lock: std::sync::Mutex<()>,
-    select_count: AtomicU64,
     use_random: bool,
     start_instant: Instant,
 }
@@ -266,7 +273,10 @@ impl ResolverPool {
     pub const FAILURE_THRESHOLD: usize = 3;
     pub const BASE_COOLDOWN: Duration = Duration::from_secs(2);
     pub const MAX_COOLDOWN: Duration = Duration::from_secs(60);
+    #[cfg(test)]
     pub const DEFAULT_MAX_IN_FLIGHT: usize = 32;
+    #[cfg(not(test))]
+    const DEFAULT_MAX_IN_FLIGHT: usize = 32;
 
     #[cfg(test)]
     #[must_use]
@@ -282,22 +292,25 @@ impl ResolverPool {
     ) -> Self {
         let cap = max_in_flight.max(1);
         let mut entries = Vec::with_capacity(resolvers.len());
+        let mut seen = HashSet::with_capacity(resolvers.len());
+        #[cfg(test)]
         let mut addr_to_index = HashMap::with_capacity(resolvers.len());
 
         for addr in resolvers {
-            if let std::collections::hash_map::Entry::Vacant(vacant) = addr_to_index.entry(addr) {
-                let idx = entries.len();
-                vacant.insert(idx);
+            if seen.insert(addr) {
+                #[cfg(test)]
+                addr_to_index.insert(addr, entries.len());
                 entries.push(Arc::new(ResolverEntry::with_max_in_flight(addr, cap)));
             }
         }
 
         Self {
             inner: Arc::new(ResolverPoolInner {
+                pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
                 entries: entries.into_boxed_slice(),
+                #[cfg(test)]
                 addr_to_index,
                 disable_lock: std::sync::Mutex::new(()),
-                select_count: AtomicU64::new(0),
                 use_random,
                 start_instant: Instant::now(),
             }),
@@ -329,6 +342,7 @@ impl ResolverPool {
         u64::try_from(self.inner.start_instant.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
+    #[cfg(test)]
     #[inline]
     fn find_entry(&self, resolver: SocketAddr) -> Option<&Arc<ResolverEntry>> {
         self.inner
@@ -337,33 +351,31 @@ impl ResolverPool {
             .and_then(|&idx| self.inner.entries.get(idx))
     }
 
-    /// Select a resolver favoring low-latency and high-success responsive resolvers.
+    /// Select a resolver entry favoring low-latency and high-success responsive resolvers.
     #[inline]
     #[must_use]
-    pub fn select(&self) -> Option<SocketAddr> {
-        self.select_excluding(&[])
+    pub fn select_entry(&self) -> Option<Arc<ResolverEntry>> {
+        self.select_entry_excluding(&[])
     }
 
-    /// Select a resolver excluding specific addresses (useful for in-query retries).
+    /// Select a resolver entry excluding specific addresses (useful for in-query retries).
     #[must_use]
-    pub fn select_excluding(&self, excluded: &[SocketAddr]) -> Option<SocketAddr> {
+    pub fn select_entry_excluding(&self, excluded: &[SocketAddr]) -> Option<Arc<ResolverEntry>> {
         if self.inner.entries.is_empty() {
             return None;
         }
 
-        self.inner.select_count.fetch_add(1, Ordering::Relaxed);
-
         let total = self.inner.entries.len();
-        let mut candidates = SmallList::<usize, 16>::with_capacity(total);
-        let mut unsaturated = SmallList::<usize, 16>::with_capacity(total);
+        let mut candidates = SmallList::<usize, 64>::with_capacity(total);
+        let mut unsaturated = SmallList::<usize, 64>::with_capacity(total);
 
         let Some(indices) = self.collect_candidates(excluded, &mut candidates, &mut unsaturated)
         else {
-            return self.fallback();
+            return self.fallback_entry();
         };
 
         if indices.len() == 1 {
-            return Some(self.inner.entries[indices[0]].addr);
+            return Some(Arc::clone(&self.inner.entries[indices[0]]));
         }
 
         if self.inner.use_random {
@@ -373,11 +385,24 @@ impl ResolverPool {
         }
     }
 
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub fn select(&self) -> Option<SocketAddr> {
+        self.select_entry().map(|e| e.addr)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn select_excluding(&self, excluded: &[SocketAddr]) -> Option<SocketAddr> {
+        self.select_entry_excluding(excluded).map(|e| e.addr)
+    }
+
     fn collect_candidates<'a>(
         &self,
         excluded: &[SocketAddr],
-        candidates: &'a mut SmallList<usize, 16>,
-        unsaturated: &'a mut SmallList<usize, 16>,
+        candidates: &'a mut SmallList<usize, 64>,
+        unsaturated: &'a mut SmallList<usize, 64>,
     ) -> Option<&'a [usize]> {
         let filter_excluded = !excluded.is_empty();
         self.populate_candidates(filter_excluded, excluded, candidates, unsaturated);
@@ -401,8 +426,8 @@ impl ResolverPool {
         &self,
         filter_excluded: bool,
         excluded: &[SocketAddr],
-        candidates: &mut SmallList<usize, 16>,
-        unsaturated: &mut SmallList<usize, 16>,
+        candidates: &mut SmallList<usize, 64>,
+        unsaturated: &mut SmallList<usize, 64>,
     ) {
         candidates.clear();
         unsaturated.clear();
@@ -417,37 +442,44 @@ impl ResolverPool {
         }
     }
 
-    fn swrr_select(&self, candidate_indices: &[usize]) -> Option<SocketAddr> {
-        let mut total_weight: i64 = 0;
-        let mut best_entry: Option<&Arc<ResolverEntry>> = None;
-        let mut max_current_weight = i64::MIN;
+    fn swrr_select(&self, candidate_indices: &[usize]) -> Option<Arc<ResolverEntry>> {
+        let entry_count = self.inner.entries.len();
+        let pool_id = self.inner.pool_id;
 
-        for &idx in candidate_indices {
-            let entry = &self.inner.entries[idx];
-            let weight = i64::try_from(entry.calculate_weight()).unwrap_or(1);
-            total_weight = total_weight.saturating_add(weight);
-
-            let cur = entry.current_weight.fetch_add(weight, Ordering::Relaxed) + weight;
-            if cur > max_current_weight {
-                max_current_weight = cur;
-                best_entry = Some(entry);
+        SWRR_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            if state.0 != pool_id || state.1.len() != entry_count {
+                state.0 = pool_id;
+                state.1.clear();
+                state.1.resize(entry_count, 0);
             }
-        }
 
-        best_entry.map_or_else(
-            || self.fallback(),
-            |chosen| {
-                chosen
-                    .current_weight
-                    .fetch_sub(total_weight, Ordering::Relaxed);
-                Some(chosen.addr)
-            },
-        )
+            let mut total_weight: i64 = 0;
+            let mut best_idx: Option<usize> = None;
+            let mut max_current_weight = i64::MIN;
+
+            for &idx in candidate_indices {
+                let weight = i64::try_from(self.inner.entries[idx].calculate_weight()).unwrap_or(1);
+                total_weight = total_weight.saturating_add(weight);
+                state.1[idx] = state.1[idx].saturating_add(weight);
+                if state.1[idx] > max_current_weight {
+                    max_current_weight = state.1[idx];
+                    best_idx = Some(idx);
+                }
+            }
+
+            if let Some(chosen_idx) = best_idx {
+                state.1[chosen_idx] = state.1[chosen_idx].saturating_sub(total_weight);
+                Some(Arc::clone(&self.inner.entries[chosen_idx]))
+            } else {
+                self.fallback_entry()
+            }
+        })
     }
 
-    fn weighted_random_select(&self, candidate_indices: &[usize]) -> Option<SocketAddr> {
+    fn weighted_random_select(&self, candidate_indices: &[usize]) -> Option<Arc<ResolverEntry>> {
         let mut total_weight: u64 = 0;
-        let mut weights = SmallList::<u64, 16>::with_capacity(candidate_indices.len());
+        let mut weights = SmallList::<u64, 64>::with_capacity(candidate_indices.len());
 
         for &idx in candidate_indices {
             let w = self.inner.entries[idx].calculate_weight();
@@ -456,7 +488,7 @@ impl ResolverPool {
         }
 
         if total_weight == 0 {
-            return self.fallback();
+            return self.fallback_entry();
         }
 
         let mut rng = rand::rng();
@@ -467,17 +499,17 @@ impl ResolverPool {
         for (i, &idx) in candidate_indices.iter().enumerate() {
             acc = acc.saturating_add(weight_slice[i]);
             if target < acc {
-                return Some(self.inner.entries[idx].addr);
+                return Some(Arc::clone(&self.inner.entries[idx]));
             }
         }
 
         candidate_indices
             .last()
-            .map(|&idx| self.inner.entries[idx].addr)
+            .map(|&idx| Arc::clone(&self.inner.entries[idx]))
     }
 
-    #[inline]
     #[cfg(test)]
+    #[inline]
     #[must_use]
     pub fn is_disabled(&self, resolver: SocketAddr) -> bool {
         let now_ms = self.elapsed_millis();
@@ -487,16 +519,13 @@ impl ResolverPool {
 
     #[inline]
     #[must_use]
-    pub fn fallback(&self) -> Option<SocketAddr> {
-        self.inner.entries.first().map(|e| e.addr)
+    pub fn fallback_entry(&self) -> Option<Arc<ResolverEntry>> {
+        self.inner.entries.first().map(Arc::clone)
     }
 
-    /// Temporarily disable a resolver for the specified duration.
+    /// Temporarily disable a resolver entry for the specified duration.
     /// Will not disable if it would leave no resolvers available.
-    pub fn disable(&self, resolver: SocketAddr, duration: Duration) {
-        let Some(entry) = self.find_entry(resolver) else {
-            return;
-        };
+    fn disable_entry(&self, entry: &ResolverEntry, duration: Duration) {
         let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         let _guard = self
             .inner
@@ -508,15 +537,21 @@ impl ResolverPool {
             .inner
             .entries
             .iter()
-            .any(|e| e.addr != resolver && !e.is_disabled(now_ms));
+            .any(|e| e.addr != entry.addr && !e.is_disabled(now_ms));
 
         if other_available {
             entry.disable(now_ms.saturating_add(duration_ms));
         }
     }
 
-    /// Record a successful resolution with measured latency.
-    /// Resets consecutive failures and progressive cooldown backoff, and updates EWMA latency and success rate.
+    #[cfg(test)]
+    pub fn disable(&self, resolver: SocketAddr, duration: Duration) {
+        if let Some(entry) = self.find_entry(resolver) {
+            self.disable_entry(entry, duration);
+        }
+    }
+
+    #[cfg(test)]
     pub fn record_success_with_latency(&self, resolver: SocketAddr, latency: Duration) {
         if let Some(entry) = self.find_entry(resolver) {
             entry.record_success(latency);
@@ -529,38 +564,48 @@ impl ResolverPool {
         self.record_success_with_latency(resolver, Duration::from_millis(20));
     }
 
-    /// Record a failure for a resolver.
+    /// Record a failure for a resolver entry.
     /// If consecutive failures reach the threshold, triggers progressive exponential cooldown backoff.
-    pub fn record_failure(&self, resolver: SocketAddr) {
-        let Some(entry) = self.find_entry(resolver) else {
-            return;
-        };
-
+    pub fn record_entry_failure(&self, entry: &ResolverEntry) {
         if let Some(streak) = entry.record_failure(Self::FAILURE_THRESHOLD) {
             let shift = u32::try_from(streak).unwrap_or(5).min(5);
             let multiplier = 1u32 << shift;
             let cooldown = (Self::BASE_COOLDOWN * multiplier).min(Self::MAX_COOLDOWN);
-            self.disable(resolver, cooldown);
+            self.disable_entry(entry, cooldown);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn record_failure(&self, resolver: SocketAddr) {
+        if let Some(entry) = self.find_entry(resolver) {
+            self.record_entry_failure(entry);
         }
     }
 
     /// Compute adaptive Retransmission Timeout (RTO) for a resolver based on EWMA latency.
+    #[cfg(test)]
     #[must_use]
     pub fn rto(&self, resolver: SocketAddr) -> Duration {
         self.find_entry(resolver)
             .map_or_else(|| Duration::from_millis(1500), |entry| entry.rto())
     }
 
-    /// Acquire an in-flight permit for the resolver, bounding concurrent queries.
-    pub async fn acquire_permit(&self, resolver: SocketAddr) -> Option<ResolverPermit> {
-        let entry = self.find_entry(resolver)?;
+    /// Acquire an in-flight permit for the given resolver entry, bounding concurrent queries.
+    pub async fn acquire_entry_permit(&self, entry: &Arc<ResolverEntry>) -> Option<ResolverPermit> {
         let semaphore_permit = entry
             .in_flight_semaphore
             .clone()
             .acquire_owned()
             .await
             .ok()?;
-        Some(ResolverPermit::new(entry.clone(), semaphore_permit))
+        Some(ResolverPermit::new(Arc::clone(entry), semaphore_permit))
+    }
+
+    /// Acquire an in-flight permit for the resolver address, bounding concurrent queries.
+    #[cfg(test)]
+    pub async fn acquire_permit(&self, resolver: SocketAddr) -> Option<ResolverPermit> {
+        let entry = self.find_entry(resolver)?;
+        self.acquire_entry_permit(entry).await
     }
 
     /// Non-blocking attempt to acquire an in-flight permit for the resolver.
@@ -572,14 +617,11 @@ impl ResolverPool {
         Some(ResolverPermit::new(entry.clone(), semaphore_permit))
     }
 
-    /// Paces queries to the specified resolver ensuring minimum interval between consecutive dispatches.
-    pub async fn pace_resolver(&self, resolver: SocketAddr, interval: Duration) {
+    /// Paces queries to the specified resolver entry ensuring minimum interval between consecutive dispatches.
+    pub async fn pace_entry(&self, entry: &ResolverEntry, interval: Duration) {
         if interval.is_zero() {
             return;
         }
-        let Some(entry) = self.find_entry(resolver) else {
-            return;
-        };
 
         let interval_us = u64::try_from(interval.as_micros()).unwrap_or(u64::MAX);
         let now_us = self.elapsed_micros();
@@ -588,6 +630,13 @@ impl ResolverPool {
         if scheduled_us > now_us {
             let wait_us = scheduled_us - now_us;
             tokio::time::sleep(Duration::from_micros(wait_us)).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn pace_resolver(&self, resolver: SocketAddr, interval: Duration) {
+        if let Some(entry) = self.find_entry(resolver) {
+            self.pace_entry(entry, interval).await;
         }
     }
 
@@ -1086,8 +1135,8 @@ mod tests {
     #[test]
     fn test_resolver_entry_layout() {
         use std::mem::{align_of, size_of};
-        assert_eq!(align_of::<ResolverEntry>(), 8);
-        assert!(size_of::<ResolverEntry>() > 0);
+        assert_eq!(align_of::<ResolverEntry>(), 64);
+        assert!(size_of::<ResolverEntry>() >= 64);
     }
 
     #[test]
@@ -1101,8 +1150,8 @@ mod tests {
             false,
         );
 
-        let mut candidates = SmallList::<usize, 16>::with_capacity(3);
-        let mut unsaturated = SmallList::<usize, 16>::with_capacity(3);
+        let mut candidates = SmallList::<usize, 64>::with_capacity(3);
+        let mut unsaturated = SmallList::<usize, 64>::with_capacity(3);
         pool.populate_candidates(false, &[], &mut candidates, &mut unsaturated);
 
         assert_eq!(candidates.len(), 3);

@@ -17,7 +17,7 @@ use crate::{
         error::DnsError,
         format::create_query_response_string,
         protocol::{DnsPacket, QueryType, RData, ResourceRecord},
-        resolver_selector::{self, ResolverPool},
+        resolver_selector::{self, ResolverEntry, ResolverPool},
     },
     io::{cli::CommandArgs, logger::sanitize_terminal},
     log_error, log_success,
@@ -157,14 +157,14 @@ impl LookupContext {
         &self,
         fqdn: &str,
         wildcard_records: Option<&HashSet<RData>>,
-    ) -> Result<(SocketAddr, HashSet<ResourceRecord>), QueryFailure> {
-        let mut aggregated = HashSet::new();
+    ) -> Result<(SocketAddr, Vec<ResourceRecord>), QueryFailure> {
+        let mut aggregated: Vec<ResourceRecord> = Vec::new();
         let mut first_failure: Option<QueryFailure> = None;
         let mut success_resolver: Option<SocketAddr> = None;
 
         match self.execute_query(fqdn, self.query_plan.primary).await {
             Ok((resolver, packet)) => {
-                aggregated.extend(packet.answers);
+                aggregated = packet.answers;
                 success_resolver = Some(resolver);
             }
             Err(failure) => {
@@ -182,7 +182,11 @@ impl LookupContext {
                     if success_resolver.is_none() {
                         success_resolver = Some(resolver);
                     }
-                    aggregated.extend(packet.answers);
+                    for record in packet.answers {
+                        if !aggregated.contains(&record) {
+                            aggregated.push(record);
+                        }
+                    }
                 }
                 Err(failure) => {
                     update_failure(&mut first_failure, failure);
@@ -213,23 +217,22 @@ impl LookupContext {
         tried_stack: &mut [SocketAddr; 4],
         tried_count: &mut usize,
         tried_heap: &mut Option<Vec<SocketAddr>>,
-    ) -> SocketAddr {
-        let resolver = if attempt == 0 {
-            self.resolver_pool
-                .select()
-                .unwrap_or(resolver_selector::DEFAULT_RESOLVER)
+    ) -> (SocketAddr, Option<Arc<ResolverEntry>>) {
+        let entry = if attempt == 0 {
+            self.resolver_pool.select_entry()
         } else {
             let excluded = tried_heap
                 .as_ref()
                 .map_or_else(|| &tried_stack[..*tried_count], Vec::as_slice);
             self.resolver_pool
-                .select_excluding(excluded)
-                .unwrap_or_else(|| {
-                    self.resolver_pool
-                        .select()
-                        .unwrap_or(resolver_selector::DEFAULT_RESOLVER)
-                })
+                .select_entry_excluding(excluded)
+                .or_else(|| self.resolver_pool.select_entry())
         };
+        let resolver = entry
+            .as_ref()
+            .map_or(resolver_selector::DEFAULT_RESOLVER, |selected| {
+                selected.addr
+            });
 
         if *tried_count < tried_stack.len() && tried_heap.is_none() {
             tried_stack[*tried_count] = resolver;
@@ -243,7 +246,43 @@ impl LookupContext {
             heap.push(resolver);
         }
 
-        resolver
+        (resolver, entry)
+    }
+
+    fn record_attempt_outcome(
+        &self,
+        entry: Option<&ResolverEntry>,
+        error: Option<&DnsError>,
+        latency: Duration,
+    ) -> bool {
+        let Some(error) = error else {
+            if let Some(selected) = entry {
+                selected.record_success(latency);
+            }
+            if let Some(delay) = &self.delay {
+                delay.report_query_result(true);
+            }
+            return false;
+        };
+
+        let is_resolver_failure = match error {
+            DnsError::Network(_) | DnsError::Timeout(_) => true,
+            DnsError::Nameserver(msg) => msg.contains("SERVFAIL") || msg.contains("REFUSED"),
+            _ => false,
+        };
+
+        if let Some(selected) = entry {
+            if is_resolver_failure {
+                self.resolver_pool.record_entry_failure(selected);
+            } else {
+                // Valid DNS negative replies (NXDOMAIN / NoRecordsFound) prove resolver health and RTT.
+                selected.record_success(latency);
+            }
+        }
+        if let Some(delay) = &self.delay {
+            delay.report_query_result(!is_resolver_failure);
+        }
+        is_resolver_failure
     }
 
     async fn perform_query(
@@ -251,13 +290,14 @@ impl LookupContext {
         fqdn: &str,
         query_type: QueryType,
     ) -> Result<(SocketAddr, DnsPacket), QueryFailure> {
+        const FALLBACK_RTO: Duration = Duration::from_millis(800);
         let mut tried_stack = [resolver_selector::DEFAULT_RESOLVER; 4];
         let mut tried_count = 0;
         let mut tried_heap: Option<Vec<SocketAddr>> = None;
         let mut last_failure = None;
 
         for attempt in 0..=self.max_retries {
-            let resolver = self.select_resolver_for_attempt(
+            let (resolver, entry) = self.select_resolver_for_attempt(
                 attempt,
                 &mut tried_stack,
                 &mut tried_count,
@@ -265,20 +305,23 @@ impl LookupContext {
             );
 
             // Item 5: Per-resolver in-flight caps (bounded concurrency, avoids bursts and drops)
-            let permit = self.resolver_pool.acquire_permit(resolver).await;
+            let permit = match entry.as_ref() {
+                Some(selected) => self.resolver_pool.acquire_entry_permit(selected).await,
+                None => None,
+            };
 
             // Item 5: Per-resolver throttling / pacing
-            if let Some(delay) = &self.delay {
+            if let (Some(selected), Some(delay)) = (entry.as_deref(), &self.delay) {
                 let millis = delay.get_delay();
                 if millis > 0 {
                     self.resolver_pool
-                        .pace_resolver(resolver, Duration::from_millis(millis))
+                        .pace_entry(selected, Duration::from_millis(millis))
                         .await;
                 }
             }
 
             // Item 7: Adaptive/tuned RTO based on EWMA latency
-            let base_rto = self.resolver_pool.rto(resolver);
+            let base_rto = entry.as_deref().map_or(FALLBACK_RTO, ResolverEntry::rto);
             let rto = if attempt == 0 {
                 base_rto
             } else {
@@ -304,37 +347,14 @@ impl LookupContext {
 
             match result {
                 Ok(packet) => {
-                    self.resolver_pool
-                        .record_success_with_latency(resolver, latency);
-                    if let Some(delay) = &self.delay {
-                        delay.report_query_result(true);
-                    }
+                    self.record_attempt_outcome(entry.as_deref(), None, latency);
                     return Ok((resolver, packet));
                 }
                 Err(error) => {
-                    let is_resolver_failure = match &error {
-                        DnsError::Network(_) | DnsError::Timeout(_) => true,
-                        DnsError::Nameserver(msg) => {
-                            msg.contains("SERVFAIL") || msg.contains("REFUSED")
-                        }
-                        _ => false,
-                    };
-
-                    if is_resolver_failure {
-                        self.resolver_pool.record_failure(resolver);
-                    } else {
-                        // Valid DNS negative replies (NXDOMAIN / NoRecordsFound) prove resolver health and RTT.
-                        self.resolver_pool
-                            .record_success_with_latency(resolver, latency);
-                    }
-
-                    if let Some(delay) = &self.delay {
-                        delay.report_query_result(!is_resolver_failure);
-                    }
-
+                    let is_resolver_failure =
+                        self.record_attempt_outcome(entry.as_deref(), Some(&error), latency);
                     let retryable = is_resolver_failure && attempt < self.max_retries;
                     last_failure = Some(QueryFailure { resolver, error });
-
                     if !retryable {
                         break;
                     }
@@ -354,7 +374,7 @@ fn format_query_result_line(
     label: &str,
     target_suffix: Option<&str>,
     resolver: SocketAddr,
-    records: Option<&HashSet<ResourceRecord>>,
+    records: Option<&[ResourceRecord]>,
 ) -> Option<String> {
     if args.quiet {
         return None;
@@ -392,7 +412,7 @@ pub fn print_query_result(
     label: &str,
     target_suffix: Option<&str>,
     resolver: SocketAddr,
-    records: Option<&HashSet<ResourceRecord>>,
+    records: Option<&[ResourceRecord]>,
 ) {
     if let Some(message) = format_query_result_line(args, label, target_suffix, resolver, records) {
         log_success!(message);
