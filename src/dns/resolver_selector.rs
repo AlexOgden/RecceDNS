@@ -659,6 +659,15 @@ impl ResolverPool {
             .count()
     }
 
+    #[must_use]
+    pub fn total_in_flight_capacity(&self) -> usize {
+        self.inner
+            .entries
+            .iter()
+            .map(|entry| entry.max_in_flight.load(Ordering::Relaxed))
+            .sum()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn total_count(&self) -> usize {

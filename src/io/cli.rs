@@ -264,16 +264,6 @@ pub fn setup_basic_spinner() -> ProgressBar {
     spinner
 }
 
-pub fn update_progress_bar(
-    pb: &ProgressBar,
-    index: usize,
-    total: u64,
-    failed_count: Option<usize>,
-    delay: Option<&Delay>,
-) {
-    update_progress_bar_batch(pb, (index + 1) as u64, total, 1, failed_count, delay);
-}
-
 pub fn update_progress_bar_batch(
     pb: &ProgressBar,
     current: u64,

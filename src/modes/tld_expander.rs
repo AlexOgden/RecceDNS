@@ -1,6 +1,7 @@
 use std::{
     cmp::{Reverse, max},
     collections::HashSet,
+    fmt::Write as _,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -13,7 +14,7 @@ use std::{
 use anyhow::Result;
 use colored::Colorize;
 use indicatif::ProgressBar;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::{
     dns::{
@@ -29,7 +30,9 @@ use crate::{
         logger, wordlist,
     },
     log_error, log_info, log_success, log_warn,
-    modes::shared_state::{LookupContext, QueryPlan, print_query_error, print_query_result},
+    modes::shared_state::{
+        LookupContext, QueryPlan, print_query_error, print_query_result, recv_batch,
+    },
     network::http,
 };
 
@@ -101,7 +104,7 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
     );
 
     let slot_limit = num_threads.saturating_mul(32).clamp(1, 4096);
-    let rx = spawn_tld_workers(tld_list_vec, shared_context, slot_limit, &interrupted);
+    let rx = spawn_tld_workers(tld_list_vec, &shared_context, slot_limit, &interrupted);
 
     let found_count = collect_tld_results(
         rx,
@@ -168,32 +171,59 @@ fn build_tld_context(
 
 fn spawn_tld_workers(
     tld_list: Vec<String>,
-    shared_context: Arc<TldContext>,
+    shared_context: &Arc<TldContext>,
     slot_limit: usize,
     interrupted: &Arc<AtomicBool>,
 ) -> mpsc::Receiver<TldResult> {
+    const WORKER_BATCH_SIZE: usize = 8;
+
+    if tld_list.is_empty() {
+        let (_tx, rx) = mpsc::channel(1);
+        return rx;
+    }
+
+    let pool_cap = shared_context.lookup.resolver_pool_capacity();
+    let worker_count = slot_limit.min(pool_cap.max(1)).min(tld_list.len()).max(1);
     let buffer_size = tld_list.len().clamp(1, 1000);
     let (tx, rx) = mpsc::channel(buffer_size);
-    let semaphore = Arc::new(Semaphore::new(slot_limit));
-    let feeder_interrupted = Arc::clone(interrupted);
+    let work_cap = worker_count.saturating_mul(2).clamp(16, 1024);
+    let (work_tx, work_rx) = mpsc::channel(work_cap);
 
+    let feeder_interrupted = Arc::clone(interrupted);
     tokio::spawn(async move {
         for tld in tld_list {
-            if feeder_interrupted.load(Ordering::SeqCst) {
+            if feeder_interrupted.load(Ordering::SeqCst) || work_tx.send(tld).await.is_err() {
                 break;
             }
-            let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                break;
-            };
-            let ctx = shared_context.clone();
-            let task_tx = tx.clone();
-            tokio::spawn(async move {
-                let outcome = resolve_tld(ctx.as_ref(), &tld).await;
-                let _ = task_tx.send(outcome).await;
-                drop(permit);
-            });
         }
     });
+
+    let shared_rx = Arc::new(Mutex::new(work_rx));
+    for _ in 0..worker_count {
+        let work = Arc::clone(&shared_rx);
+        let ctx = Arc::clone(shared_context);
+        let task_tx = tx.clone();
+        let worker_interrupted = Arc::clone(interrupted);
+
+        tokio::spawn(async move {
+            let mut fqdn_buf = String::with_capacity(ctx.base_domain.len() + 32);
+            let mut batch = Vec::with_capacity(WORKER_BATCH_SIZE);
+
+            while recv_batch(&work, &mut batch, WORKER_BATCH_SIZE).await {
+                batch.reverse();
+                while let Some(tld) = batch.pop() {
+                    if worker_interrupted.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let outcome = resolve_tld(ctx.as_ref(), &tld, &mut fqdn_buf).await;
+                    if task_tx.send(outcome).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    drop(tx);
 
     rx
 }
@@ -208,7 +238,9 @@ async fn collect_tld_results(
 ) -> usize {
     let mut found_count = 0usize;
     let mut error_count = 0usize;
-    let mut processed = 0usize;
+    let mut processed: u64 = 0;
+    let mut unrendered_count: u64 = 0;
+    let mut last_pb_update = Instant::now();
 
     while let Some(received) = rx.recv().await {
         if interrupted.load(Ordering::SeqCst) {
@@ -239,31 +271,52 @@ async fn collect_tld_results(
             }
         }
 
-        if let Some(pb) = progress_bar {
-            cli::update_progress_bar(
+        processed += 1;
+        unrendered_count += 1;
+
+        if let Some(pb) = progress_bar
+            && (last_pb_update.elapsed() >= Duration::from_millis(50) || unrendered_count >= 50)
+        {
+            cli::update_progress_bar_batch(
                 pb,
                 processed,
-                total_tlds,
+                total_tlds.max(processed),
+                unrendered_count,
                 Some(error_count),
                 cmd_args.delay.as_ref(),
             );
+            unrendered_count = 0;
+            last_pb_update = Instant::now();
         }
-        processed += 1;
+    }
+
+    if let Some(pb) = progress_bar
+        && unrendered_count > 0
+    {
+        cli::update_progress_bar_batch(
+            pb,
+            processed,
+            total_tlds.max(processed),
+            unrendered_count,
+            Some(error_count),
+            cmd_args.delay.as_ref(),
+        );
     }
 
     found_count
 }
 
-async fn resolve_tld(ctx: &TldContext, tld: &str) -> TldResult {
-    let fqdn = if ctx.base_domain.is_empty() {
-        tld.to_string()
+async fn resolve_tld(ctx: &TldContext, tld: &str, fqdn_buf: &mut String) -> TldResult {
+    fqdn_buf.clear();
+    if ctx.base_domain.is_empty() {
+        fqdn_buf.push_str(tld);
     } else {
-        format!("{}.{}", ctx.base_domain, tld)
-    };
+        let _ = write!(fqdn_buf, "{}.{tld}", ctx.base_domain);
+    }
 
-    match ctx.lookup.execute_plan(&fqdn, None).await {
-        Ok((resolver, records)) => Ok((fqdn, resolver, records)),
-        Err(failure) => Err((fqdn, failure.resolver, failure.error)),
+    match ctx.lookup.execute_plan(fqdn_buf, None).await {
+        Ok((resolver, records)) => Ok((fqdn_buf.clone(), resolver, records)),
+        Err(failure) => Err((fqdn_buf.clone(), failure.resolver, failure.error)),
     }
 }
 
