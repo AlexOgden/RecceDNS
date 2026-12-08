@@ -13,28 +13,36 @@ The mutator uses two components:
 1. **Mutation Rules:** Define the syntax for how mutations should be constructed (e.g. `[sub]-[word]`).
 2. **Mutation Words:** Define the wordlist to inject into the rules (e.g. `dev`, `staging`, `prod`).
 
-Whenever subdomains resolve successfully in a pass, they are passed into the mutator to produce candidate permutations (up to 3 recursive mutation rounds per run, deduplicated and capped at 253 bytes total FQDN length / 63 bytes per label). Generated candidates are queued and queried after the initial wordlist pass.
+Whenever subdomains resolve successfully in a pass, they are passed into the mutator to produce unique candidate permutations:
+- Up to **4,096** permutations per discovered subdomain
+- Up to **50,000** newly queued candidates per round
+- Up to **3** recursive mutation rounds per run, deduplicated against all previously tested names and generated mutations
+- Validated against DNS bounds: non-empty labels `<= 63` bytes and total candidate FQDN `<= 253` bytes
+
+Generated candidates are queued and queried after the initial wordlist pass.
 
 ## Usage
 
-You can enable the mutation engine using these CLI flags:
-- `-M` or `--mutate` (enables built-in defaults)
-- `--mutate-rules <FILE>` (custom rules file)
-- `--mutate-words <FILE>` (custom wordlist file)
+You can enable the mutation engine using CLI flags or environment variables:
+- `-M` or `--mutate` (`RECCEDNS_MUTATE`) — enables built-in default rules and words
+- `--mutate-rules <FILE>` (`RECCEDNS_MUTATE_RULES`) — custom rules file
+- `--mutate-words <FILE>` (`RECCEDNS_MUTATE_WORDS`) — custom wordlist file
+
+Supplying `--mutate-rules` and/or `--mutate-words` automatically enables the mutation engine without needing `-M`/`--mutate`; omitted parts fall back to built-in defaults.
 
 ### Built-in Defaults
-To use the built-in defaults for both rules and words, just pass the `--mutate` flag:
+To use the built-in defaults for both rules and words, pass `--mutate`:
 
 ```sh
-reccedns -m s -t example.com -w subdomains.txt --mutate
+reccedns -m s -d 1.1.1.1 -t example.com -w subdomains.txt --mutate
 ```
 
 ### Custom Rules
-Create a text file containing rules. Lines starting with `#` are ignored. 
+Create a text file containing one rule per line. Blank lines and lines starting with `#` are ignored.
 
 **Placeholders:**
 - `[sub]` is replaced with the discovered subdomain (e.g., `api`).
-- `[word]` is replaced by each word in the mutation wordlist.
+- `[word]` is replaced by each word in the mutation wordlist. Rules without `[word]` (e.g., `internal-[sub]`) are also supported and evaluated once per discovered subdomain.
 
 Example `rules.txt`:
 ```text
@@ -45,7 +53,7 @@ Example `rules.txt`:
 ```
 
 ### Custom Words
-Create a standard wordlist text file.
+Create a wordlist file with one word per line. Blank lines and lines starting with `#` are ignored.
 
 Example `words.txt`:
 ```text
@@ -69,5 +77,5 @@ Built-in words: `dev`, `staging`, `prod`, `test`, `api`, `v1`, `v2`.
 
 Run with custom rules:
 ```sh
-reccedns -m s -t example.com -w subdomains.txt --mutate-rules rules.txt --mutate-words words.txt
+reccedns -m s -d 1.1.1.1 -t example.com -w subdomains.txt --mutate-rules rules.txt --mutate-words words.txt
 ```

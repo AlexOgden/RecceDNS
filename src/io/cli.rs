@@ -83,13 +83,13 @@ pub struct CommandArgs {
     )]
     pub query_types: Vec<QueryType>,
 
-    /// Delay in milliseconds between non-primary DNS requests for subdomain enumeration. Fixed value, range, or adaptive delay.
+    /// Per-resolver query delay in milliseconds (subdomain, reverse IP, and TLD modes).
     /// Fixed: '1000', Range: '500-1000', Adaptive: 'A:500-1000', or default adaptive delay: 'A'
     #[arg(short = 'D', long, required = false, value_parser = parse_delay, env = "RECCEDNS_DELAY")]
     pub delay: Option<Delay>,
 
-    /// Number of threads to use for subdomain enumeration
-    /// Default is the number of logical CPUs minus one
+    /// Number of threads for subdomain, reverse IP, and TLD modes (1-1024).
+    /// Defaults to logical CPUs minus one (capped at 6 in TLD mode)
     #[arg(short = 'T', long, required = false, env = "RECCEDNS_THREADS")]
     pub threads: Option<usize>,
 
@@ -127,15 +127,15 @@ pub struct CommandArgs {
     #[arg(long, env = "RECCEDNS_NO_RETRY")]
     pub no_retry: bool,
 
-    /// Don't print the DNS records in subdomain enumeration, only show the subdomains
+    /// Don't print the DNS records in subdomain, reverse IP, or TLD modes
     #[arg(long, env = "RECCEDNS_NO_PRINT_RECORDS")]
     pub no_print_records: bool,
 
-    /// Don't print errors for failed queries during subdomain enumeration
+    /// Suppress failed query error messages across all modes (including retries)
     #[arg(long, env = "RECCEDNS_NO_PRINT_ERRORS")]
     pub no_print_errors: bool,
 
-    /// Don't calculate average query time and print it at the end
+    /// Don't calculate or print end-of-run query statistics
     #[arg(long, env = "RECCEDNS_NO_QUERY_STATS")]
     pub no_query_stats: bool,
 
