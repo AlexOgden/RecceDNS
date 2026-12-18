@@ -1,11 +1,14 @@
 use std::{fmt::Write as _, sync::LazyLock, time::Duration};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{Method, Request, StatusCode, Uri, header::USER_AGENT};
+use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
+use hyper::{
+    Method, Request, StatusCode, Uri,
+    header::{CONTENT_LENGTH, USER_AGENT},
+};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
+    client::legacy::{self, Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
 use thiserror::Error;
@@ -34,20 +37,39 @@ static HTTPS_CLIENT: LazyLock<Client<HttpsConnector<HttpConnector>, Empty<Bytes>
 
 #[derive(Error, Debug)]
 pub enum HttpError {
-    #[error("Invalid URL '{url}': {reason}")]
+    #[error("invalid URL '{url}': {reason}")]
     InvalidUrl { url: String, reason: String },
+
+    #[error("failed to build HTTP request: {0}")]
+    BuildRequest(#[source] hyper::http::Error),
 
     #[error("HTTPS request timed out after {0:.1?}")]
     Timeout(Duration),
 
     #[error("HTTPS transport error: {0}")]
-    Transport(String),
+    Transport(#[source] legacy::Error),
 
     #[error("HTTP status error: {0}")]
     Status(StatusCode),
 
-    #[error("Failed to read HTTP response body: {0}")]
-    Body(String),
+    #[error("HTTP response body exceeded limit of {limit} bytes")]
+    BodyTooLarge { limit: usize },
+
+    #[error("failed to read HTTP response body: {0}")]
+    Body(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl HttpError {
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        match self {
+            Self::Timeout(_) | Self::Transport(_) | Self::Body(_) => true,
+            Self::Status(status) => {
+                matches!(status.as_u16(), 408 | 429 | 500..=599)
+            }
+            Self::InvalidUrl { .. } | Self::BuildRequest(_) | Self::BodyTooLarge { .. } => false,
+        }
+    }
 }
 
 pub async fn get_bytes(url: &str) -> Result<Bytes, HttpError> {
@@ -66,29 +88,53 @@ async fn get_bytes_with_limit(url: &str, max_body_bytes: usize) -> Result<Bytes,
             reason: "only https:// URLs are permitted".to_string(),
         });
     }
+    if uri.authority().is_none() {
+        return Err(HttpError::InvalidUrl {
+            url: url.to_string(),
+            reason: "URL must include a host".to_string(),
+        });
+    }
 
     let request = Request::builder()
         .method(Method::GET)
         .uri(uri)
         .header(USER_AGENT, concat!("reccedns/", env!("CARGO_PKG_VERSION")))
         .body(Empty::<Bytes>::new())
-        .map_err(|e| HttpError::Transport(e.to_string()))?;
+        .map_err(HttpError::BuildRequest)?;
 
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let response = HTTPS_CLIENT
             .request(request)
             .await
-            .map_err(|e| HttpError::Transport(e.to_string()))?;
+            .map_err(HttpError::Transport)?;
 
         let status = response.status();
         if !status.is_success() {
             return Err(HttpError::Status(status));
         }
 
+        if let Some(len_header) = response.headers().get(CONTENT_LENGTH)
+            && let Ok(len_str) = len_header.to_str()
+            && let Ok(content_len) = len_str.trim().parse::<usize>()
+            && content_len > max_body_bytes
+        {
+            return Err(HttpError::BodyTooLarge {
+                limit: max_body_bytes,
+            });
+        }
+
         Limited::new(response.into_body(), max_body_bytes)
             .collect()
             .await
-            .map_err(|e| HttpError::Body(e.to_string()))
+            .map_err(|e| {
+                if e.is::<LengthLimitError>() {
+                    HttpError::BodyTooLarge {
+                        limit: max_body_bytes,
+                    }
+                } else {
+                    HttpError::Body(e)
+                }
+            })
             .map(http_body_util::Collected::to_bytes)
     })
     .await
@@ -145,5 +191,30 @@ mod tests {
 
         let invalid = get_bytes("not a url").await;
         assert!(matches!(invalid, Err(HttpError::InvalidUrl { .. })));
+
+        let no_host = get_bytes("https:///path").await;
+        assert!(matches!(no_host, Err(HttpError::InvalidUrl { .. })));
+    }
+
+    #[test]
+    fn test_http_error_retryability() {
+        assert!(
+            !HttpError::InvalidUrl {
+                url: "http://x".to_string(),
+                reason: "bad".to_string(),
+            }
+            .is_retryable()
+        );
+        assert!(!HttpError::BodyTooLarge { limit: 1024 }.is_retryable());
+        assert!(!HttpError::Status(StatusCode::BAD_REQUEST).is_retryable());
+        assert!(!HttpError::Status(StatusCode::FORBIDDEN).is_retryable());
+        assert!(!HttpError::Status(StatusCode::NOT_FOUND).is_retryable());
+
+        assert!(HttpError::Status(StatusCode::REQUEST_TIMEOUT).is_retryable());
+        assert!(HttpError::Status(StatusCode::TOO_MANY_REQUESTS).is_retryable());
+        assert!(HttpError::Status(StatusCode::INTERNAL_SERVER_ERROR).is_retryable());
+        assert!(HttpError::Status(StatusCode::BAD_GATEWAY).is_retryable());
+        assert!(HttpError::Status(StatusCode::SERVICE_UNAVAILABLE).is_retryable());
+        assert!(HttpError::Timeout(Duration::from_secs(1)).is_retryable());
     }
 }

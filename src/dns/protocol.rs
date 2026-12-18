@@ -2,16 +2,45 @@
 #![allow(clippy::struct_excessive_bools)]
 #![allow(clippy::too_many_lines)]
 
-use anyhow::Result;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use clap::ValueEnum;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use serde::Serialize;
-use std::net::{Ipv4Addr, Ipv6Addr};
 use strum_macros::Display;
+use thiserror::Error;
 
-use crate::io::packet_buffer::PacketBuffer;
+use crate::io::packet_buffer::{PacketBuffer, PacketBufferError};
 
 use super::error::DnsError;
+
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    #[error(transparent)]
+    Buffer(#[from] PacketBufferError),
+    #[error("invalid result code: {0}")]
+    InvalidResultCode(u8),
+    #[error("invalid query type: {0}")]
+    InvalidQueryType(u16),
+    #[error("RDATA length overflow")]
+    RdataLengthOverflow,
+    #[error("RDATA exceeds packet bounds")]
+    RdataOutOfBounds,
+    #[error("invalid {qtype} RDATA length: {len}")]
+    InvalidRdataLength { qtype: &'static str, len: usize },
+    #[error("TXT string exceeds RDATA bounds")]
+    TxtOutOfBounds,
+    #[error("RDATA length mismatch")]
+    RdataLengthMismatch,
+    #[error("format error (FORMERR)")]
+    FormatError,
+    #[error("DNS reply did not have QR=1")]
+    NotAResponse,
+    #[error("unexpected DNS question count: {0}")]
+    UnexpectedQuestionCount(usize),
+    #[error("DNS response question mismatch (expected {expected}, got {actual})")]
+    QuestionMismatch { expected: String, actual: String },
+}
 
 #[derive(
     Debug,
@@ -86,6 +115,12 @@ pub struct DnsHeader {
     pub resource_entries: u16,
 }
 
+impl Default for DnsHeader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DnsHeader {
     pub const fn new() -> Self {
         Self {
@@ -110,7 +145,7 @@ impl DnsHeader {
         }
     }
 
-    pub fn read(&mut self, buffer: &mut PacketBuffer) -> Result<()> {
+    pub fn read(&mut self, buffer: &mut PacketBuffer) -> Result<(), ProtocolError> {
         self.id = buffer.read_u16()?;
 
         let flags = buffer.read_u16()?;
@@ -122,7 +157,9 @@ impl DnsHeader {
         self.opcode = (a >> 3) & 0x0F;
         self.response = (a & (1 << 7)) > 0;
 
-        self.rescode = ResultCode::try_from(b & 0x0F)?;
+        let raw_rescode = b & 0x0F;
+        self.rescode = ResultCode::try_from(raw_rescode)
+            .map_err(|_| ProtocolError::InvalidResultCode(raw_rescode))?;
         self.checking_disabled = (b & (1 << 4)) > 0;
         self.authed_data = (b & (1 << 5)) > 0;
         self.z = (b & (1 << 6)) > 0;
@@ -137,7 +174,7 @@ impl DnsHeader {
     }
 
     #[cfg(test)]
-    pub fn write(&self, buffer: &mut PacketBuffer) -> Result<()> {
+    pub fn write(&self, buffer: &mut PacketBuffer) -> Result<(), ProtocolError> {
         buffer.write_u16(self.id)?;
 
         buffer.write_u8(
@@ -181,15 +218,18 @@ impl DnsQuestion {
         }
     }
 
-    pub fn read(&mut self, buffer: &mut PacketBuffer) -> Result<()> {
+    pub fn read(&mut self, buffer: &mut PacketBuffer) -> Result<(), ProtocolError> {
+        self.name.clear();
         buffer.read_qname(&mut self.name)?;
-        self.qtype = QueryType::try_from(buffer.read_u16()?)?;
+        let raw_qtype = buffer.read_u16()?;
+        self.qtype = QueryType::try_from(raw_qtype)
+            .map_err(|_| ProtocolError::InvalidQueryType(raw_qtype))?;
         self.qclass = buffer.read_u16()?;
         Ok(())
     }
 
     #[cfg(test)]
-    pub fn write(&self, buffer: &mut PacketBuffer) -> Result<()> {
+    pub fn write(&self, buffer: &mut PacketBuffer) -> Result<(), ProtocolError> {
         buffer.write_qname(&self.name)?;
         buffer.write_u16(self.qtype as u16)?;
         buffer.write_u16(self.qclass)?;
@@ -206,7 +246,7 @@ pub struct ResourceRecord {
 }
 
 impl ResourceRecord {
-    pub fn read(buffer: &mut PacketBuffer) -> Result<Self> {
+    pub fn read(buffer: &mut PacketBuffer) -> Result<Self, ProtocolError> {
         let mut name = String::new();
         buffer.read_qname(&mut name)?;
 
@@ -218,8 +258,10 @@ impl ResourceRecord {
         let rdata_start = buffer.pos();
         let rdata_end = rdata_start
             .checked_add(data_len)
-            .ok_or_else(|| anyhow::anyhow!("RDATA length overflow"))?;
-        anyhow::ensure!(rdata_end <= buffer.len(), "RDATA exceeds packet bounds");
+            .ok_or(ProtocolError::RdataLengthOverflow)?;
+        if rdata_end > buffer.len() {
+            return Err(ProtocolError::RdataOutOfBounds);
+        }
 
         let Ok(qtype) = QueryType::try_from(qtype_num) else {
             buffer.step(data_len)?;
@@ -236,13 +278,23 @@ impl ResourceRecord {
 
         let data = match qtype {
             QueryType::A => {
-                anyhow::ensure!(data_len == 4, "Invalid A RDATA length: {data_len}");
+                if data_len != 4 {
+                    return Err(ProtocolError::InvalidRdataLength {
+                        qtype: "A",
+                        len: data_len,
+                    });
+                }
                 let ip_raw = buffer.read_u32()?;
                 let ip = Ipv4Addr::from(ip_raw);
                 RData::A(ip)
             }
             QueryType::AAAA => {
-                anyhow::ensure!(data_len == 16, "Invalid AAAA RDATA length: {data_len}");
+                if data_len != 16 {
+                    return Err(ProtocolError::InvalidRdataLength {
+                        qtype: "AAAA",
+                        len: data_len,
+                    });
+                }
                 let mut segments = [0u16; 8];
                 for segment in &mut segments {
                     *segment = buffer.read_u16()?;
@@ -273,10 +325,9 @@ impl ResourceRecord {
                 let mut raw = Vec::with_capacity(data_len);
                 while buffer.pos() < rdata_end {
                     let txt_len = usize::from(buffer.read_u8()?);
-                    anyhow::ensure!(
-                        buffer.pos() + txt_len <= rdata_end,
-                        "TXT string exceeds RDATA bounds"
-                    );
+                    if buffer.pos().saturating_add(txt_len) > rdata_end {
+                        return Err(ProtocolError::TxtOutOfBounds);
+                    }
                     raw.extend_from_slice(buffer.read_slice(txt_len)?);
                 }
                 let text = String::from_utf8(raw)
@@ -319,7 +370,10 @@ impl ResourceRecord {
             QueryType::DNSKEY => {
                 let key_len = data_len
                     .checked_sub(4)
-                    .ok_or_else(|| anyhow::anyhow!("DNSKEY RDATA too short: {data_len}"))?;
+                    .ok_or(ProtocolError::InvalidRdataLength {
+                        qtype: "DNSKEY",
+                        len: data_len,
+                    })?;
                 let flags = buffer.read_u16()?;
                 let protocol = buffer.read_u8()?;
                 let algorithm = buffer.read_u8()?;
@@ -345,7 +399,9 @@ impl ResourceRecord {
             }
         };
 
-        anyhow::ensure!(buffer.pos() == rdata_end, "RDATA length mismatch");
+        if buffer.pos() != rdata_end {
+            return Err(ProtocolError::RdataLengthMismatch);
+        }
 
         Ok(Self {
             name,
@@ -356,7 +412,7 @@ impl ResourceRecord {
     }
 
     #[cfg(test)]
-    pub fn write(&self, buffer: &mut PacketBuffer) -> Result<()> {
+    pub fn write(&self, buffer: &mut PacketBuffer) -> Result<(), ProtocolError> {
         buffer.write_qname(&self.name)?;
         buffer.write_u16(self.data.qtype_num())?;
         buffer.write_u16(self.class)?;
@@ -391,7 +447,13 @@ impl ResourceRecord {
                     buffer.write_u8(0)?;
                 } else {
                     for chunk in txt.as_bytes().chunks(255) {
-                        buffer.write_u8(u8::try_from(chunk.len())?)?;
+                        let chunk_len = u8::try_from(chunk.len()).map_err(|_| {
+                            ProtocolError::InvalidRdataLength {
+                                qtype: "TXT",
+                                len: chunk.len(),
+                            }
+                        })?;
+                        buffer.write_u8(chunk_len)?;
                         for &byte in chunk {
                             buffer.write_u8(byte)?;
                         }
@@ -442,7 +504,11 @@ impl ResourceRecord {
         }
 
         let end_pos = buffer.pos();
-        let size = u16::try_from(end_pos - start_pos)?;
+        let raw_size = end_pos - start_pos;
+        let size = u16::try_from(raw_size).map_err(|_| ProtocolError::InvalidRdataLength {
+            qtype: "RR",
+            len: raw_size,
+        })?;
 
         buffer.set_u16(length_pos, size)?;
 
@@ -538,6 +604,12 @@ pub struct DnsPacket {
     pub resources: Vec<ResourceRecord>,
 }
 
+impl Default for DnsPacket {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DnsPacket {
     pub const fn new() -> Self {
         Self {
@@ -551,18 +623,13 @@ impl DnsPacket {
 
     pub fn from_buffer_answers_only(buffer: &mut PacketBuffer) -> Result<Self, DnsError> {
         let mut result = Self::new();
-        result
-            .header
-            .read(buffer)
-            .map_err(|_| DnsError::ProtocolData("Failed to read DNS header".to_owned()))?;
+        result.header.read(buffer)?;
 
         let q_cap = usize::from(result.header.questions).min(16);
         result.questions.reserve(q_cap);
         for _ in 0..result.header.questions {
             let mut question = DnsQuestion::new(String::new(), QueryType::ANY);
-            question
-                .read(buffer)
-                .map_err(|_| DnsError::ProtocolData("Failed to read DNS question".to_owned()))?;
+            question.read(buffer)?;
             result.questions.push(question);
         }
 
@@ -573,8 +640,7 @@ impl DnsPacket {
         let a_cap = usize::from(result.header.answers).min(64);
         result.answers.reserve(a_cap);
         for _ in 0..result.header.answers {
-            let rec = ResourceRecord::read(buffer)
-                .map_err(|_| DnsError::ProtocolData("Failed to read DNS answer".to_owned()))?;
+            let rec = ResourceRecord::read(buffer)?;
             result.answers.push(rec);
         }
 
@@ -589,15 +655,11 @@ impl DnsPacket {
         }
 
         for _ in 0..result.header.authoritative_entries {
-            let rec = ResourceRecord::read(buffer).map_err(|_| {
-                DnsError::ProtocolData("Failed to read DNS authoritative entry".to_owned())
-            })?;
+            let rec = ResourceRecord::read(buffer)?;
             result.authorities.push(rec);
         }
         for _ in 0..result.header.resource_entries {
-            let rec = ResourceRecord::read(buffer).map_err(|_| {
-                DnsError::ProtocolData("Failed to read DNS resource entry".to_owned())
-            })?;
+            let rec = ResourceRecord::read(buffer)?;
             result.resources.push(rec);
         }
 
@@ -612,26 +674,19 @@ impl DnsPacket {
         self.header.authoritative_entries = self.authorities.len() as u16;
         self.header.resource_entries = self.resources.len() as u16;
 
-        self.header
-            .write(buffer)
-            .map_err(|_| DnsError::ProtocolData("Failed to write DNS header".to_owned()))?;
+        self.header.write(buffer)?;
 
         for question in &self.questions {
-            question
-                .write(buffer)
-                .map_err(|_| DnsError::ProtocolData("Failed to write DNS question".to_owned()))?;
+            question.write(buffer)?;
         }
         for rec in &self.answers {
-            rec.write(buffer)
-                .map_err(|_| DnsError::ProtocolData("Failed to write DNS answer".to_owned()))?;
+            rec.write(buffer)?;
         }
         for rec in &self.authorities {
-            rec.write(buffer)
-                .map_err(|_| DnsError::ProtocolData("Failed to write DNS authority".to_owned()))?;
+            rec.write(buffer)?;
         }
         for rec in &self.resources {
-            rec.write(buffer)
-                .map_err(|_| DnsError::ProtocolData("Failed to write DNS resources".to_owned()))?;
+            rec.write(buffer)?;
         }
 
         Ok(())
@@ -1153,5 +1208,17 @@ mod tests {
         assert_eq!(parsed.answers.len(), 1);
         assert_eq!(parsed.authorities, []);
         assert_eq!(parsed.resources, []);
+    }
+
+    #[test]
+    fn test_dns_question_read_clears_existing_name() {
+        let mut buf = PacketBuffer::new();
+        let expected = DnsQuestion::new("fresh.example.com".to_string(), QueryType::A);
+        expected.write(&mut buf).unwrap();
+        buf.set_pos(0).unwrap();
+
+        let mut reused = DnsQuestion::new("stale.invalid".to_string(), QueryType::ANY);
+        reused.read(&mut buf).unwrap();
+        assert_eq!(reused, expected);
     }
 }

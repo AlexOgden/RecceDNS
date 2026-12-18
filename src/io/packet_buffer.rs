@@ -1,23 +1,66 @@
-use anyhow::{Result, anyhow};
+use thiserror::Error;
 
 pub const INLINE_PACKET_SIZE: usize = 512;
 pub const MAX_PACKET_SIZE: usize = 65_535;
+pub const MAX_QNAME_WIRE_LEN: usize = 255;
 const MAX_QNAME_JUMPS: usize = 128;
 const DNS_HEADER_LEN: usize = 12;
 const MAX_QNAME_LENGTH: usize = 253;
 
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketBufferError {
+    #[error("exceeds maximum DNS packet size")]
+    PacketTooLarge,
+    #[error("end of buffer")]
+    EndOfBuffer,
+    #[error("position overflow")]
+    PositionOverflow,
+    #[error("position out of bounds")]
+    PositionOutOfBounds,
+    #[error("compression jump limit exceeded")]
+    JumpLimitExceeded,
+    #[error("compression pointer out of bounds")]
+    CompressionPointerOutOfBounds,
+    #[error("compression pointer into DNS header")]
+    CompressionPointerIntoHeader,
+    #[error("compression pointer must point backward")]
+    CompressionPointerNotBackward,
+    #[error("qname exceeds maximum length")]
+    QnameTooLong,
+    #[error("invalid DNS label type flags")]
+    InvalidLabelFlags,
+    #[error("empty domain label")]
+    EmptyLabel,
+    #[error("domain label exceeds 63 bytes")]
+    LabelTooLong,
+}
+
+type Result<T> = std::result::Result<T, PacketBufferError>;
+
 // Intentional: avoids heap allocation on the hot path for <=512B UDP DNS packets.
+#[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 enum BufferStorage {
     Inline([u8; INLINE_PACKET_SIZE]),
     Heap(Vec<u8>),
 }
 
+#[derive(Debug, Clone)]
 pub struct PacketBuffer {
     storage: BufferStorage,
     pos: usize,
     len: usize,
 }
+
+impl PartialEq for PacketBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.pos == other.pos
+            && self.len == other.len
+            && self.as_slice()[..self.len] == other.as_slice()[..self.len]
+    }
+}
+
+impl Eq for PacketBuffer {}
 
 impl Default for PacketBuffer {
     fn default() -> Self {
@@ -38,7 +81,7 @@ impl PacketBuffer {
     #[cfg(test)]
     pub fn with_capacity(capacity: usize) -> Result<Self> {
         if capacity > MAX_PACKET_SIZE {
-            return Err(anyhow!("Capacity exceeds maximum DNS packet size"));
+            return Err(PacketBufferError::PacketTooLarge);
         }
         if capacity <= INLINE_PACKET_SIZE {
             return Ok(Self::new());
@@ -52,7 +95,7 @@ impl PacketBuffer {
 
     pub fn from_vec(data: Vec<u8>) -> Result<Self> {
         if data.len() > MAX_PACKET_SIZE {
-            return Err(anyhow!("Data too large"));
+            return Err(PacketBufferError::PacketTooLarge);
         }
         let len = data.len();
         Ok(Self {
@@ -62,10 +105,9 @@ impl PacketBuffer {
         })
     }
 
-    #[cfg(test)]
     pub fn from_slice(data: &[u8]) -> Result<Self> {
         if data.len() > MAX_PACKET_SIZE {
-            return Err(anyhow!("Data too large"));
+            return Err(PacketBufferError::PacketTooLarge);
         }
         if data.len() > INLINE_PACKET_SIZE {
             return Ok(Self {
@@ -124,7 +166,7 @@ impl PacketBuffer {
 
     pub fn set_data(&mut self, data: &[u8]) -> Result<()> {
         if data.len() > MAX_PACKET_SIZE {
-            return Err(anyhow!("Data too large"));
+            return Err(PacketBufferError::PacketTooLarge);
         }
 
         if data.len() <= INLINE_PACKET_SIZE {
@@ -136,6 +178,9 @@ impl PacketBuffer {
                     self.storage = BufferStorage::Inline(buf);
                 }
             }
+        } else if let BufferStorage::Heap(buf) = &mut self.storage {
+            buf.clear();
+            buf.extend_from_slice(data);
         } else {
             self.storage = BufferStorage::Heap(data.to_vec());
         }
@@ -150,18 +195,18 @@ impl PacketBuffer {
         let new_pos = self
             .pos
             .checked_add(steps)
-            .ok_or_else(|| anyhow!("Position overflow"))?;
+            .ok_or(PacketBufferError::PositionOverflow)?;
         if new_pos > self.len {
-            return Err(anyhow!("End of buffer"));
+            return Err(PacketBufferError::EndOfBuffer);
         }
         self.pos = new_pos;
 
         Ok(())
     }
 
-    pub fn set_pos(&mut self, pos: usize) -> Result<()> {
+    pub const fn set_pos(&mut self, pos: usize) -> Result<()> {
         if pos > self.len {
-            return Err(anyhow!("Position out of bounds"));
+            return Err(PacketBufferError::PositionOutOfBounds);
         }
         self.pos = pos;
 
@@ -172,9 +217,9 @@ impl PacketBuffer {
     pub fn set_u16(&mut self, pos: usize, val: u16) -> Result<()> {
         let hi_pos = pos
             .checked_add(1)
-            .ok_or_else(|| anyhow!("Position overflow"))?;
+            .ok_or(PacketBufferError::PositionOverflow)?;
         if hi_pos >= self.len {
-            return Err(anyhow!("Position out of bounds"));
+            return Err(PacketBufferError::PositionOutOfBounds);
         }
         let bytes = self.as_mut_slice();
         bytes[pos] = (val >> 8) as u8;
@@ -184,7 +229,7 @@ impl PacketBuffer {
 
     pub fn read_u8(&mut self) -> Result<u8> {
         if self.pos >= self.len {
-            return Err(anyhow!("End of buffer"));
+            return Err(PacketBufferError::EndOfBuffer);
         }
         let result = self.as_slice()[self.pos];
         self.pos += 1;
@@ -196,9 +241,9 @@ impl PacketBuffer {
         let new_pos = self
             .pos
             .checked_add(2)
-            .ok_or_else(|| anyhow!("Position overflow"))?;
+            .ok_or(PacketBufferError::PositionOverflow)?;
         if new_pos > self.len {
-            return Err(anyhow!("End of buffer"));
+            return Err(PacketBufferError::EndOfBuffer);
         }
         let slice = self.as_slice();
         let result = u16::from_be_bytes([slice[self.pos], slice[self.pos + 1]]);
@@ -211,9 +256,9 @@ impl PacketBuffer {
         let new_pos = self
             .pos
             .checked_add(4)
-            .ok_or_else(|| anyhow!("Position overflow"))?;
+            .ok_or(PacketBufferError::PositionOverflow)?;
         if new_pos > self.len {
-            return Err(anyhow!("End of buffer"));
+            return Err(PacketBufferError::EndOfBuffer);
         }
         let slice = self.as_slice();
         let result = u32::from_be_bytes([
@@ -231,9 +276,9 @@ impl PacketBuffer {
         let new_pos = self
             .pos
             .checked_add(len)
-            .ok_or_else(|| anyhow!("Position overflow"))?;
+            .ok_or(PacketBufferError::PositionOverflow)?;
         if new_pos > self.len {
-            return Err(anyhow!("End of buffer"));
+            return Err(PacketBufferError::EndOfBuffer);
         }
         let start = self.pos;
         self.pos = new_pos;
@@ -245,46 +290,56 @@ impl PacketBuffer {
     }
 
     pub fn read_qname(&mut self, outstr: &mut String) -> Result<()> {
+        let orig_out_len = outstr.len();
+        match self.read_qname_inner(outstr) {
+            Ok(end_pos) => self.set_pos(end_pos),
+            Err(err) => {
+                outstr.truncate(orig_out_len);
+                Err(err)
+            }
+        }
+    }
+
+    fn read_qname_inner(&self, outstr: &mut String) -> Result<usize> {
         let start_pos = self.pos();
         let mut pos = start_pos;
         let mut max_offset = start_pos;
-        let mut jumped = false;
+        let mut first_jump_next_pos: Option<usize> = None;
         let mut jumps_performed = 0;
         let mut decoded_len = 0usize;
         let mut delim = "";
 
         loop {
-            if jumps_performed > MAX_QNAME_JUMPS {
-                return Err(anyhow!("Limit of {MAX_QNAME_JUMPS} jumps exceeded"));
-            }
-
             let len = self.get_byte(pos)?;
             match len & 0xC0 {
                 0xC0 => {
+                    if jumps_performed >= MAX_QNAME_JUMPS {
+                        return Err(PacketBufferError::JumpLimitExceeded);
+                    }
                     let next_pos = pos
                         .checked_add(2)
-                        .ok_or_else(|| anyhow!("Position overflow"))?;
-                    if !jumped {
-                        self.set_pos(next_pos)?;
+                        .ok_or(PacketBufferError::PositionOverflow)?;
+                    if next_pos > self.len {
+                        return Err(PacketBufferError::EndOfBuffer);
                     }
 
                     let b2 = u16::from(self.get_byte(pos + 1)?);
                     let offset = usize::from(((u16::from(len) & 0x3F) << 8) | b2);
                     if offset >= self.len {
-                        return Err(anyhow!("Compression pointer out of bounds"));
+                        return Err(PacketBufferError::CompressionPointerOutOfBounds);
                     }
                     // RFC 1035 §4.1.4 compression pointers must point backward within the message
                     // and cannot point into the fixed 12-byte DNS header.
                     if start_pos >= DNS_HEADER_LEN && offset < DNS_HEADER_LEN {
-                        return Err(anyhow!("Compression pointer into DNS header"));
+                        return Err(PacketBufferError::CompressionPointerIntoHeader);
                     }
                     if offset >= max_offset {
-                        return Err(anyhow!("Compression pointer must point backward"));
+                        return Err(PacketBufferError::CompressionPointerNotBackward);
                     }
+                    first_jump_next_pos.get_or_insert(next_pos);
                     max_offset = offset;
                     pos = offset;
 
-                    jumped = true;
                     jumps_performed += 1;
                 }
                 0x00 => {
@@ -299,7 +354,7 @@ impl PacketBuffer {
                         .saturating_add(delim.len())
                         .saturating_add(label_len);
                     if decoded_len > MAX_QNAME_LENGTH {
-                        return Err(anyhow!("QNAME exceeds maximum length"));
+                        return Err(PacketBufferError::QnameTooLong);
                     }
 
                     outstr.reserve(delim.len() + label_len);
@@ -328,21 +383,17 @@ impl PacketBuffer {
                     pos += label_len;
                 }
                 _ => {
-                    return Err(anyhow!("Invalid DNS label type flags"));
+                    return Err(PacketBufferError::InvalidLabelFlags);
                 }
             }
         }
 
-        if !jumped {
-            self.set_pos(pos)?;
-        }
-
-        Ok(())
+        Ok(first_jump_next_pos.unwrap_or(pos))
     }
 
     pub fn get_byte(&self, pos: usize) -> Result<u8> {
         if pos >= self.len {
-            return Err(anyhow!("End of buffer"));
+            return Err(PacketBufferError::EndOfBuffer);
         }
         Ok(self.as_slice()[pos])
     }
@@ -350,16 +401,16 @@ impl PacketBuffer {
     fn get_range(&self, start: usize, len: usize) -> Result<&[u8]> {
         let end = start
             .checked_add(len)
-            .ok_or_else(|| anyhow!("Range overflow"))?;
+            .ok_or(PacketBufferError::PositionOverflow)?;
         if end > self.len {
-            return Err(anyhow!("End of buffer"));
+            return Err(PacketBufferError::EndOfBuffer);
         }
         Ok(&self.as_slice()[start..end])
     }
 
     pub fn write(&mut self, val: u8) -> Result<()> {
         if self.pos >= self.capacity() {
-            return Err(anyhow!("End of buffer"));
+            return Err(PacketBufferError::EndOfBuffer);
         }
         let pos = self.pos;
         self.as_mut_slice()[pos] = val;
@@ -375,27 +426,21 @@ impl PacketBuffer {
     }
 
     pub fn write_u16(&mut self, val: u16) -> Result<()> {
-        self.write((val >> 8) as u8)?;
-        self.write((val & 0xFF) as u8)?;
-        Ok(())
+        self.write_slice(&val.to_be_bytes())
     }
 
     #[cfg(test)]
     pub fn write_u32(&mut self, val: u32) -> Result<()> {
-        self.write(((val >> 24) & 0xFF) as u8)?;
-        self.write(((val >> 16) & 0xFF) as u8)?;
-        self.write(((val >> 8) & 0xFF) as u8)?;
-        self.write((val & 0xFF) as u8)?;
-        Ok(())
+        self.write_slice(&val.to_be_bytes())
     }
 
     pub fn write_slice(&mut self, data: &[u8]) -> Result<()> {
         let new_pos = self
             .pos
             .checked_add(data.len())
-            .ok_or_else(|| anyhow!("Position overflow"))?;
+            .ok_or(PacketBufferError::PositionOverflow)?;
         if new_pos > self.capacity() {
-            return Err(anyhow!("End of buffer"));
+            return Err(PacketBufferError::EndOfBuffer);
         }
         let start = self.pos;
         self.as_mut_slice()[start..new_pos].copy_from_slice(data);
@@ -409,23 +454,39 @@ impl PacketBuffer {
     pub fn write_qname(&mut self, domain: &str) -> Result<()> {
         let domain = domain.strip_suffix('.').unwrap_or(domain);
         if domain.is_empty() {
-            self.write_u8(0)?;
-            return Ok(());
+            return self.write_u8(0);
+        }
+
+        let mut wire_len = 1usize; // trailing 0-length root label
+        for part in domain.split('.') {
+            if part.is_empty() {
+                return Err(PacketBufferError::EmptyLabel);
+            }
+            if part.len() > 63 {
+                return Err(PacketBufferError::LabelTooLong);
+            }
+            wire_len = wire_len.saturating_add(1).saturating_add(part.len());
+            if wire_len > MAX_QNAME_WIRE_LEN {
+                return Err(PacketBufferError::QnameTooLong);
+            }
+        }
+
+        let end_pos = self
+            .pos
+            .checked_add(wire_len)
+            .ok_or(PacketBufferError::PositionOverflow)?;
+        if end_pos > self.capacity() {
+            return Err(PacketBufferError::EndOfBuffer);
         }
 
         for part in domain.split('.') {
-            if part.is_empty() {
-                return Err(anyhow!("Empty domain label"));
-            }
-            if part.len() > 63 {
-                return Err(anyhow!("Domain part too long"));
-            }
-            let q_length = u8::try_from(part.len()).map_err(|_| anyhow!("Domain part too long"))?;
+            let Ok(q_length) = u8::try_from(part.len()) else {
+                return Err(PacketBufferError::LabelTooLong);
+            };
             self.write_u8(q_length)?;
             self.write_slice(part.as_bytes())?;
         }
-        self.write_u8(0)?;
-        Ok(())
+        self.write_u8(0)
     }
 }
 
@@ -745,5 +806,77 @@ mod tests {
         assert_eq!(name, "api.example.com");
 
         assert!(PacketBuffer::from_vec(vec![0u8; MAX_PACKET_SIZE + 1]).is_err());
+    }
+
+    #[test]
+    fn test_atomic_write_u16_u32_and_qname_bounds() {
+        let mut buf = PacketBuffer::new();
+        buf.pos = INLINE_PACKET_SIZE - 1;
+        buf.len = INLINE_PACKET_SIZE - 1;
+        assert_eq!(buf.write_u16(0x1234), Err(PacketBufferError::EndOfBuffer));
+        assert_eq!(buf.pos(), INLINE_PACKET_SIZE - 1);
+        assert_eq!(buf.len(), INLINE_PACKET_SIZE - 1);
+
+        assert_eq!(
+            buf.write_u32(0x1234_5678),
+            Err(PacketBufferError::EndOfBuffer)
+        );
+        assert_eq!(buf.pos(), INLINE_PACKET_SIZE - 1);
+        assert_eq!(buf.len(), INLINE_PACKET_SIZE - 1);
+
+        // 4 * 60 + 10 + 4 dots = 254 domain chars -> 4*(1+60) + (1+10) + 1 = 256 wire bytes > 255.
+        let mut qbuf = PacketBuffer::new();
+        let over_wire = format!(
+            "{}.{}.{}.{}.{}",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60),
+            "e".repeat(10)
+        );
+        assert_eq!(
+            qbuf.write_qname(&over_wire),
+            Err(PacketBufferError::QnameTooLong)
+        );
+        assert_eq!(qbuf.pos(), 0);
+        assert_eq!(qbuf.len(), 0);
+    }
+
+    #[test]
+    fn test_read_qname_preserves_state_on_error_and_partial_eq_and_heap_reuse() {
+        let mut data = vec![0u8; 16];
+        data[12] = 1;
+        data[13] = b'w';
+        data[14] = 0xC0;
+        data[15] = 2; // invalid pointer into DNS header
+        let mut buf = PacketBuffer::from_slice(&data).unwrap();
+        buf.set_pos(12).unwrap();
+        let mut out = "prefix:".to_string();
+        assert_eq!(
+            buf.read_qname(&mut out),
+            Err(PacketBufferError::CompressionPointerIntoHeader)
+        );
+        assert_eq!(buf.pos(), 12);
+        assert_eq!(out, "prefix:");
+
+        // Heap capacity reuse
+        let large1 = vec![1u8; INLINE_PACKET_SIZE + 64];
+        let large2 = vec![2u8; INLINE_PACKET_SIZE + 16];
+        let mut heap_buf = PacketBuffer::from_vec(large1).unwrap();
+        let cap_before = match &heap_buf.storage {
+            BufferStorage::Heap(v) => v.capacity(),
+            BufferStorage::Inline(_) => 0,
+        };
+        heap_buf.set_data(&large2).unwrap();
+        let cap_after = match &heap_buf.storage {
+            BufferStorage::Heap(v) => v.capacity(),
+            BufferStorage::Inline(_) => 0,
+        };
+        assert_eq!(cap_before, cap_after);
+
+        // PartialEq across Inline vs Heap with identical active bytes & pos
+        let inline = PacketBuffer::from_slice(&[1, 2, 3]).unwrap();
+        let heap = PacketBuffer::from_vec(vec![1, 2, 3]).unwrap();
+        assert_eq!(inline, heap);
     }
 }

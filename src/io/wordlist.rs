@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const MAX_FQDN_LEN: usize = 253;
@@ -8,16 +8,23 @@ const MAX_LABEL_LEN: usize = 63;
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("Wordlist file not found: {0}")]
-    FileNotFound(String),
+    #[error("wordlist file not found: {}", .0.display())]
+    FileNotFound(PathBuf),
 
-    #[error("Error reading file: {0}")]
-    ReadError(String),
+    #[error("path is not a regular file: {}", .0.display())]
+    NotRegularFile(PathBuf),
+
+    #[error("error reading file '{}': {source}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub struct WordlistStream {
     lines: io::Lines<BufReader<File>>,
-    file_path: String,
+    file_path: PathBuf,
     failed: bool,
 }
 
@@ -48,7 +55,10 @@ impl Iterator for WordlistStream {
                 }
                 Err(e) => {
                     self.failed = true;
-                    return Some(Err(Error::ReadError(format!("{}: {e}", self.file_path))));
+                    return Some(Err(Error::Read {
+                        path: self.file_path.clone(),
+                        source: e,
+                    }));
                 }
             }
         }
@@ -56,28 +66,30 @@ impl Iterator for WordlistStream {
 }
 
 fn open_regular_file(file_path_ref: &Path) -> Result<File, Error> {
-    let display = file_path_ref.display().to_string();
     let pre_meta = std::fs::metadata(file_path_ref).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => Error::FileNotFound(display.clone()),
-        _ => Error::ReadError(format!("{display}: {e}")),
+        io::ErrorKind::NotFound => Error::FileNotFound(file_path_ref.to_path_buf()),
+        _ => Error::Read {
+            path: file_path_ref.to_path_buf(),
+            source: e,
+        },
     })?;
     if !pre_meta.is_file() {
-        return Err(Error::ReadError(format!(
-            "{display}: path is not a regular file"
-        )));
+        return Err(Error::NotRegularFile(file_path_ref.to_path_buf()));
     }
 
     let file = File::open(file_path_ref).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => Error::FileNotFound(display.clone()),
-        _ => Error::ReadError(format!("{display}: {e}")),
+        io::ErrorKind::NotFound => Error::FileNotFound(file_path_ref.to_path_buf()),
+        _ => Error::Read {
+            path: file_path_ref.to_path_buf(),
+            source: e,
+        },
     })?;
-    let meta = file
-        .metadata()
-        .map_err(|e| Error::ReadError(format!("{display}: {e}")))?;
+    let meta = file.metadata().map_err(|e| Error::Read {
+        path: file_path_ref.to_path_buf(),
+        source: e,
+    })?;
     if !meta.is_file() {
-        return Err(Error::ReadError(format!(
-            "{display}: path is not a regular file"
-        )));
+        return Err(Error::NotRegularFile(file_path_ref.to_path_buf()));
     }
     Ok(file)
 }
@@ -90,7 +102,7 @@ pub fn stream_subdomain_list<P: AsRef<Path>>(file_path: P) -> Result<WordlistStr
     let reader = BufReader::with_capacity(64 * 1024, file);
     Ok(WordlistStream {
         lines: reader.lines(),
-        file_path: file_path_ref.display().to_string(),
+        file_path: file_path_ref.to_path_buf(),
         failed: false,
     })
 }
@@ -105,11 +117,15 @@ pub fn read_subdomain_list<P: AsRef<Path>>(file_path: P) -> Result<Vec<String>, 
 pub fn read_raw_lines<P: AsRef<Path>>(file_path: P) -> Result<Vec<String>, Error> {
     let file_path_ref = file_path.as_ref();
     let file = open_regular_file(file_path_ref)?;
-    let display = file_path_ref.display().to_string();
     let reader = BufReader::with_capacity(64 * 1024, file);
     reader
         .lines()
-        .map(|res| res.map_err(|e| Error::ReadError(format!("{display}: {e}"))))
+        .map(|res| {
+            res.map_err(|e| Error::Read {
+                path: file_path_ref.to_path_buf(),
+                source: e,
+            })
+        })
         .collect()
 }
 
@@ -123,9 +139,10 @@ pub fn count_lines<P: AsRef<Path>>(file_path: P) -> Result<u64, Error> {
     let mut last_byte = b'\n';
     let mut total_bytes = 0usize;
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| Error::ReadError(format!("{}: {e}", file_path_ref.display())))?;
+        let n = file.read(&mut buf).map_err(|e| Error::Read {
+            path: file_path_ref.to_path_buf(),
+            source: e,
+        })?;
         if n == 0 {
             break;
         }
@@ -205,14 +222,26 @@ mod tests {
 
     #[test]
     fn test_rejects_directory_and_preserves_multilabel_entry() {
+        use std::error::Error as _;
+
         assert!(matches!(
             stream_subdomain_list(std::env::temp_dir()),
-            Err(Error::ReadError(_))
+            Err(Error::NotRegularFile(_))
         ));
         assert!(matches!(
             count_lines(std::env::temp_dir()),
-            Err(Error::ReadError(_))
+            Err(Error::NotRegularFile(_))
         ));
+
+        let invalid_utf8 = std::env::temp_dir().join(format!(
+            "test_reccedns_bad_utf8_{}.txt",
+            rand::random::<u64>()
+        ));
+        std::fs::write(&invalid_utf8, [0xFF, 0xFE, b'\n']).unwrap();
+        let read_err = read_raw_lines(&invalid_utf8).unwrap_err();
+        let _ = std::fs::remove_file(&invalid_utf8);
+        assert!(matches!(read_err, Error::Read { .. }));
+        assert!(read_err.source().is_some());
 
         let path = std::env::temp_dir().join(format!(
             "test_reccedns_multilabel_{}.txt",

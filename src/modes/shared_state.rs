@@ -25,6 +25,26 @@ use crate::{
     timing::delay,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptClassification {
+    HealthyNegative,
+    ResolverFailure,
+    NonResolverError,
+}
+
+const fn classify_dns_error(error: &DnsError) -> AttemptClassification {
+    match error {
+        DnsError::NoRecordsFound | DnsError::NonExistentDomain => {
+            AttemptClassification::HealthyNegative
+        }
+        DnsError::Network { .. }
+        | DnsError::Timeout(_)
+        | DnsError::Nameserver(_)
+        | DnsError::ProtocolData(_) => AttemptClassification::ResolverFailure,
+        DnsError::InvalidData(_) | DnsError::Internal(_) => AttemptClassification::NonResolverError,
+    }
+}
+
 #[derive(Clone)]
 pub struct QueryPlan {
     pub primary: QueryType,
@@ -299,24 +319,28 @@ impl LookupContext {
             return false;
         };
 
-        let is_resolver_failure = match error {
-            DnsError::Network(_) | DnsError::Timeout(_) => true,
-            DnsError::Nameserver(msg) => msg.contains("SERVFAIL") || msg.contains("REFUSED"),
-            _ => false,
-        };
-
-        if let Some(selected) = entry {
-            if is_resolver_failure {
-                self.resolver_pool.record_entry_failure(selected);
-            } else {
+        match classify_dns_error(error) {
+            AttemptClassification::HealthyNegative => {
                 // Valid DNS negative replies (NXDOMAIN / NoRecordsFound) prove resolver health and RTT.
-                selected.record_success(latency);
+                if let Some(selected) = entry {
+                    selected.record_success(latency);
+                }
+                if let Some(delay) = &self.delay {
+                    delay.report_query_result(true);
+                }
+                false
             }
+            AttemptClassification::ResolverFailure => {
+                if let Some(selected) = entry {
+                    self.resolver_pool.record_entry_failure(selected);
+                }
+                if let Some(delay) = &self.delay {
+                    delay.report_query_result(false);
+                }
+                true
+            }
+            AttemptClassification::NonResolverError => false,
         }
-        if let Some(delay) = &self.delay {
-            delay.report_query_result(!is_resolver_failure);
-        }
-        is_resolver_failure
     }
 
     async fn perform_query(
@@ -1046,5 +1070,60 @@ mod tests {
             "CNAME with differing TTL/case was duplicated"
         );
         assert_eq!(records.len(), 2);
+    }
+
+    #[test]
+    fn test_classify_dns_error_never_rewards_protocol_or_rcodes() {
+        use crate::dns::protocol::{ProtocolError, ResultCode};
+
+        let addr: SocketAddr = "1.1.1.1:53".parse().unwrap();
+
+        assert_eq!(
+            classify_dns_error(&DnsError::NoRecordsFound),
+            AttemptClassification::HealthyNegative
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::NonExistentDomain),
+            AttemptClassification::HealthyNegative
+        );
+
+        for rcode in [
+            ResultCode::SERVFAIL,
+            ResultCode::REFUSED,
+            ResultCode::NOTIMP,
+        ] {
+            assert_eq!(
+                classify_dns_error(&DnsError::Nameserver(rcode)),
+                AttemptClassification::ResolverFailure
+            );
+        }
+        assert_eq!(
+            classify_dns_error(&DnsError::ProtocolData(ProtocolError::FormatError)),
+            AttemptClassification::ResolverFailure
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::ProtocolData(ProtocolError::NotAResponse)),
+            AttemptClassification::ResolverFailure
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::Timeout(addr)),
+            AttemptClassification::ResolverFailure
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::Network {
+                context: "send".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"),
+            }),
+            AttemptClassification::ResolverFailure
+        );
+
+        assert_eq!(
+            classify_dns_error(&DnsError::InvalidData("id mismatch".to_string())),
+            AttemptClassification::NonResolverError
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::Internal("closed".to_string())),
+            AttemptClassification::NonResolverError
+        );
     }
 }

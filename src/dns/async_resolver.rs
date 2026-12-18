@@ -21,7 +21,7 @@ use crate::{io::packet_buffer::PacketBuffer, log_error, network::types::Transpor
 
 use super::{
     error::DnsError,
-    protocol::{DnsPacket, QueryType, ResultCode},
+    protocol::{DnsPacket, ProtocolError, QueryType, ResultCode},
 };
 
 // Type aliases for clarity (UDP specific)
@@ -85,7 +85,10 @@ impl UdpSocketEntry {
     async fn bind(index: usize, shutdown_tx: &broadcast::Sender<()>) -> Result<Self, DnsError> {
         let socket = UdpSocket::bind("0.0.0.0:0")
             .await
-            .map_err(|e| DnsError::Network(format!("Failed to bind UDP socket {index}: {e}")))?;
+            .map_err(|e| DnsError::Network {
+                context: format!("Failed to bind UDP socket {index}"),
+                source: e,
+            })?;
         let socket = Arc::new(socket);
         let pending_queries = Arc::new(PendingQueryMap::new());
 
@@ -221,8 +224,7 @@ fn dispatch_udp_response(
         return;
     };
 
-    let mut packet_buffer = PacketBuffer::new();
-    if packet_buffer.set_data(raw_data).is_err() {
+    let Ok(packet_buffer) = PacketBuffer::from_slice(raw_data) else {
         log_error!(format!(
             "Failed UDP set_data (ID: {query_id}) on {addr_str}"
         ));
@@ -230,7 +232,7 @@ fn dispatch_udp_response(
             "UDP Buffer handling error".to_string(),
         )));
         return;
-    }
+    };
 
     let _ = entry.sender.send(Ok(packet_buffer));
 }
@@ -327,10 +329,11 @@ where
 {
     match timeout_at(deadline, future).await {
         Ok(Ok(val)) => Ok(val),
-        Ok(Err(e)) => Err(DnsError::Network(format!(
-            "Failed to {action_name} {target}: {e}"
-        ))),
-        Err(_) => Err(DnsError::Timeout(target.to_string())),
+        Ok(Err(e)) => Err(DnsError::Network {
+            context: format!("Failed to {action_name} {target}"),
+            source: e,
+        }),
+        Err(_) => Err(DnsError::Timeout(target)),
     }
 }
 
@@ -358,12 +361,11 @@ where
 {
     match timeout_at(deadline, future).await {
         Ok(Ok(val)) => Ok(val),
-        Ok(Err(e)) => Err(TcpExchangeError::StaleConnection(DnsError::Network(
-            format!("Failed to {action_name} {target}: {e}"),
-        ))),
-        Err(_) => Err(TcpExchangeError::Other(DnsError::Timeout(
-            target.to_string(),
-        ))),
+        Ok(Err(e)) => Err(TcpExchangeError::StaleConnection(DnsError::Network {
+            context: format!("Failed to {action_name} {target}"),
+            source: e,
+        })),
+        Err(_) => Err(TcpExchangeError::Other(DnsError::Timeout(target))),
     }
 }
 
@@ -477,7 +479,7 @@ impl AsyncResolver {
     const fn should_evict_tcp_stream(err: &DnsError) -> bool {
         matches!(
             err,
-            DnsError::Network(_)
+            DnsError::Network { .. }
                 | DnsError::Timeout(_)
                 | DnsError::ProtocolData(_)
                 | DnsError::InvalidData(_)
@@ -499,28 +501,25 @@ impl AsyncResolver {
         }
 
         if !response.header.response {
-            return Err(DnsError::ProtocolData(
-                "DNS: Received query packet instead of response (QR=0)".to_string(),
-            ));
+            return Err(DnsError::ProtocolData(ProtocolError::NotAResponse));
         }
 
         if let Some(question) = response.questions.first() {
             let actual_name = question.name.strip_suffix('.').unwrap_or(&question.name);
             if !actual_name.eq_ignore_ascii_case(expected_qname) || question.qtype != expected_qtype
             {
-                return Err(DnsError::ProtocolData(format!(
-                    "DNS: Question mismatch (expected {expected_qname} {expected_qtype:?}, got {} {:?})",
-                    question.name, question.qtype
-                )));
+                return Err(DnsError::ProtocolData(ProtocolError::QuestionMismatch {
+                    expected: format!("{expected_qname} {expected_qtype:?}"),
+                    actual: format!("{} {:?}", question.name, question.qtype),
+                }));
             }
         } else if !matches!(
             response.header.rescode,
             ResultCode::FORMERR | ResultCode::NOTIMP
         ) {
-            return Err(DnsError::ProtocolData(format!(
-                "DNS: {:?} response missing question section",
-                response.header.rescode
-            )));
+            return Err(DnsError::ProtocolData(
+                ProtocolError::UnexpectedQuestionCount(0),
+            ));
         }
 
         Ok(())
@@ -608,8 +607,9 @@ impl AsyncResolver {
             .socket
             .send_to(request_buffer.get_buffer_to_pos(), dns_resolver)
             .await
-            .map_err(|e| {
-                DnsError::Network(format!("UDP: Failed to send query to {dns_resolver}: {e}"))
+            .map_err(|e| DnsError::Network {
+                context: format!("UDP: Failed to send query to {dns_resolver}"),
+                source: e,
             })?;
         drop(request_buffer);
 
@@ -623,7 +623,7 @@ impl AsyncResolver {
                     "UDP: Resolver receiver task channel closed unexpectedly".to_string(),
                 ));
             }
-            Err(_) => return Err(DnsError::Timeout(dns_resolver.to_string())),
+            Err(_) => return Err(DnsError::Timeout(dns_resolver)),
         };
 
         // Check TC=1 (bit 1 of header byte 2) before full packet parsing so truncated RRs
@@ -634,7 +634,7 @@ impl AsyncResolver {
         {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(DnsError::Timeout(dns_resolver.to_string()));
+                return Err(DnsError::Timeout(dns_resolver));
             }
             return self
                 .resolve_tcp(dns_resolver, domain, query_type, recursion, remaining)
@@ -674,7 +674,7 @@ impl AsyncResolver {
         );
         let _permit = timeout_at(deadline, endpoint_pool.semaphore.acquire())
             .await
-            .map_err(|_| DnsError::Timeout(dns_resolver.to_string()))?
+            .map_err(|_| DnsError::Timeout(dns_resolver))?
             .map_err(|_| DnsError::Internal("TCP connection pool closed".to_string()))?;
 
         if let Some(mut reused_stream) = endpoint_pool.pop_usable() {
@@ -819,16 +819,8 @@ impl AsyncResolver {
                 }
             }
             ResultCode::NXDOMAIN => Err(DnsError::NonExistentDomain),
-            ResultCode::SERVFAIL => {
-                Err(DnsError::Nameserver("Server Failed (SERVFAIL)".to_owned()))
-            }
-            ResultCode::NOTIMP => Err(DnsError::Nameserver("Not Implemented (NOTIMP)".to_owned())),
-            ResultCode::REFUSED => Err(DnsError::Nameserver("Refused (REFUSED)".to_owned())),
-            ResultCode::FORMERR => Err(DnsError::ProtocolData("Format Error (FORMERR)".to_owned())),
-            other => Err(DnsError::Nameserver(format!(
-                "Nameserver Error (RCODE {})",
-                other as u8
-            ))),
+            ResultCode::FORMERR => Err(DnsError::ProtocolData(ProtocolError::FormatError)),
+            other => Err(DnsError::Nameserver(other)),
         }
     }
 

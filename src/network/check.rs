@@ -297,22 +297,14 @@ pub async fn check_dns_resolvers_with_stats(
     dns_resolvers: &[SocketAddr],
     transport_protocol: &TransportProtocol,
     quiet: bool,
-) -> (Vec<SocketAddr>, ResolverCheckStats) {
+) -> Result<(Vec<SocketAddr>, ResolverCheckStats)> {
     if dns_resolvers.is_empty() {
-        return (Vec::new(), ResolverCheckStats::default());
+        return Ok((Vec::new(), ResolverCheckStats::default()));
     }
 
-    let resolver_pool = match AsyncResolver::new(None).await {
-        Ok(pool) => pool,
-        Err(e) => {
-            if !quiet {
-                log_error!(format!(
-                    "Failed to create DNS resolver for health check: {e}"
-                ));
-            }
-            return (Vec::new(), ResolverCheckStats::default());
-        }
-    };
+    let resolver_pool = AsyncResolver::new(None)
+        .await
+        .map_err(|e| anyhow!("Failed to create DNS resolver for health check: {e}"))?;
 
     let total = dns_resolvers.len();
     let pb = (!quiet).then(|| create_resolver_progress_bar(total));
@@ -341,6 +333,15 @@ pub async fn check_dns_resolvers_with_stats(
             Ok((index, _server, outcome)) => {
                 outcomes[index] = Some(outcome);
                 outcome
+            }
+            Err(join_err) if join_err.is_panic() => {
+                resolver_pool.shutdown();
+                if let Some(pb) = pb {
+                    pb.finish_and_clear();
+                }
+                return Err(anyhow!(
+                    "DNS resolver health-check task panicked: {join_err}"
+                ));
             }
             Err(_) => CheckOutcome::NoResponse,
         };
@@ -381,7 +382,7 @@ pub async fn check_dns_resolvers_with_stats(
         })
         .collect();
 
-    (working_resolvers, stats)
+    Ok((working_resolvers, stats))
 }
 
 /// Checks all resolvers concurrently with a progress bar, reports stats to stdout when not quiet,
@@ -390,14 +391,14 @@ pub async fn check_dns_resolvers(
     dns_resolvers: &[SocketAddr],
     transport_protocol: &TransportProtocol,
     quiet: bool,
-) -> Vec<SocketAddr> {
+) -> Result<Vec<SocketAddr>> {
     let (working, stats) =
-        check_dns_resolvers_with_stats(dns_resolvers, transport_protocol, quiet).await;
+        check_dns_resolvers_with_stats(dns_resolvers, transport_protocol, quiet).await?;
     if !quiet {
         stats.print_summary();
         println!();
     }
-    working
+    Ok(working)
 }
 
 /// Filters working resolvers, skipping the health check if `no_dns_check` is true.
@@ -406,9 +407,9 @@ pub async fn filter_working_resolvers(
     transport_protocol: &TransportProtocol,
     dns_resolvers: &[SocketAddr],
     quiet: bool,
-) -> Vec<SocketAddr> {
+) -> Result<Vec<SocketAddr>> {
     if no_dns_check || dns_resolvers.is_empty() {
-        return dns_resolvers.to_vec();
+        return Ok(dns_resolvers.to_vec());
     }
 
     check_dns_resolvers(dns_resolvers, transport_protocol, quiet).await
@@ -466,7 +467,7 @@ pub async fn initialize_resolvers(
             &resolvers,
             options.quiet,
         )
-        .await;
+        .await?;
 
         ensure!(
             !working_resolvers.is_empty(),
@@ -511,7 +512,7 @@ pub async fn initialize_resolvers(
         &discovered.resolvers,
         options.quiet,
     )
-    .await;
+    .await?;
 
     if working_resolvers.is_empty()
         && discovered.source == ResolverSource::System
@@ -532,7 +533,7 @@ pub async fn initialize_resolvers(
         }
 
         working_resolvers =
-            filter_working_resolvers(false, transport_protocol, &fallback, options.quiet).await;
+            filter_working_resolvers(false, transport_protocol, &fallback, options.quiet).await?;
     }
 
     ensure!(

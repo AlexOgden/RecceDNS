@@ -1,8 +1,7 @@
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, num::NonZeroU64, time::Duration};
 
 use anyhow::Result;
 use colored::Colorize;
-use hyper::StatusCode;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -20,7 +19,7 @@ use crate::{
 const CRTSH_URL: &str = "https://crt.sh/json?q=";
 const MAX_FQDN_LEN: usize = 253;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct CrtEntry {
     common_name: Option<String>,
     name_value: Option<String>,
@@ -29,13 +28,19 @@ struct CrtEntry {
 #[derive(Error, Debug)]
 pub enum SearchError {
     #[error("HTTP request failed: {0}")]
-    HttpRequestError(String),
+    Http(#[from] HttpError),
 
-    #[error("Received non-success status code: {0}")]
-    NonSuccessStatus(StatusCode),
+    #[error("failed to parse JSON response: {0}")]
+    JsonParse(#[from] serde_json::Error),
+}
 
-    #[error("Failed to parse JSON response: {0}")]
-    JsonParseError(#[from] serde_json::Error),
+impl SearchError {
+    const fn is_retryable(&self) -> bool {
+        match self {
+            Self::Http(err) => err.is_retryable(),
+            Self::JsonParse(_) => false,
+        }
+    }
 }
 
 pub async fn search_certificates(cmd_args: &CommandArgs) -> Result<()> {
@@ -57,9 +62,13 @@ pub async fn search_certificates(cmd_args: &CommandArgs) -> Result<()> {
         .json
         .as_ref()
         .map(|_| RecceOutput::new(target_clean.clone()));
-    let max_retries = if cmd_args.no_retry { 1 } else { 3 };
+    let max_attempts = if cmd_args.no_retry {
+        NonZeroU64::MIN
+    } else {
+        const { NonZeroU64::new(3).expect("3 is non-zero") }
+    };
 
-    let entries = fetch_entries_with_retries(cmd_args, &target_clean, max_retries).await?;
+    let entries = fetch_entries_with_retries(cmd_args, &target_clean, max_attempts).await?;
     let mut subdomains: Vec<String> = get_subdomains(&entries, &target_clean)
         .into_iter()
         .collect();
@@ -103,9 +112,11 @@ pub async fn search_certificates(cmd_args: &CommandArgs) -> Result<()> {
 async fn fetch_entries_with_retries(
     cmd_args: &CommandArgs,
     target_clean: &str,
-    max_retries: u64,
+    max_attempts: NonZeroU64,
 ) -> Result<Vec<CrtEntry>> {
-    for attempt in 1..=max_retries {
+    let max_attempts = max_attempts.get();
+    let mut attempt = 1u64;
+    loop {
         let spinner = (!cmd_args.quiet).then(|| {
             let sp = cli::setup_basic_spinner();
             sp.set_message("Searching...");
@@ -123,25 +134,22 @@ async fn fetch_entries_with_retries(
                 if let Some(sp) = spinner {
                     sp.finish_and_clear();
                 }
-                let retryable = attempt < max_retries
-                    && matches!(
-                        error,
-                        SearchError::NonSuccessStatus(_) | SearchError::HttpRequestError(_)
-                    );
+                let retryable = attempt < max_attempts && error.is_retryable();
                 if retryable {
                     if !cmd_args.quiet && !cmd_args.no_print_errors {
                         let err_text = error.to_string();
                         log_error!(format!(
-                            "Attempt {attempt}/{max_retries} failed: {}. Retrying...",
+                            "Attempt {attempt}/{max_attempts} failed: {}. Retrying...",
                             logger::sanitize_terminal(&err_text)
                         ));
                     }
                     tokio::time::sleep(Duration::from_secs(attempt + 1)).await;
+                    attempt += 1;
                 } else {
                     if !cmd_args.quiet && !cmd_args.no_print_errors {
                         let err_text = error.to_string();
                         log_error!(format!(
-                            "Attempt {attempt}/{max_retries} failed: {}.",
+                            "Attempt {attempt}/{max_attempts} failed: {}.",
                             logger::sanitize_terminal(&err_text)
                         ));
                     }
@@ -150,18 +158,13 @@ async fn fetch_entries_with_retries(
             }
         }
     }
-
-    Ok(Vec::new())
 }
 
 async fn get_results_entries(target_domain: &str) -> Result<Vec<CrtEntry>, SearchError> {
     let url = format!("{CRTSH_URL}{}", http::encode_query_component(target_domain));
-    let body_bytes = http::get_bytes(&url).await.map_err(|err| match err {
-        HttpError::Status(status) => SearchError::NonSuccessStatus(status),
-        other => SearchError::HttpRequestError(other.to_string()),
-    })?;
+    let body_bytes = http::get_bytes(&url).await?;
 
-    serde_json::from_slice(&body_bytes).map_err(SearchError::JsonParseError)
+    serde_json::from_slice(&body_bytes).map_err(SearchError::JsonParse)
 }
 
 fn extract_subdomain_prefix(raw_name: &str, target_clean: &str, suffix: &str) -> Option<String> {
@@ -250,5 +253,32 @@ mod tests {
 
         let entries: Vec<CrtEntry> = serde_json::from_slice(b"[]").unwrap();
         assert!(get_subdomains(&entries, "example.com").is_empty());
+    }
+
+    #[test]
+    fn test_search_error_retryability_and_source_chain() {
+        use hyper::StatusCode;
+        use std::error::Error as _;
+
+        let not_found = SearchError::Http(HttpError::Status(StatusCode::NOT_FOUND));
+        assert!(!not_found.is_retryable());
+        assert!(not_found.source().is_some());
+
+        let too_large = SearchError::Http(HttpError::BodyTooLarge { limit: 50 });
+        assert!(!too_large.is_retryable());
+
+        let json_err =
+            SearchError::JsonParse(serde_json::from_slice::<Vec<CrtEntry>>(b"{").unwrap_err());
+        assert!(!json_err.is_retryable());
+        assert!(json_err.source().is_some());
+
+        let rate_limited = SearchError::Http(HttpError::Status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(rate_limited.is_retryable());
+
+        let unavailable = SearchError::Http(HttpError::Status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(unavailable.is_retryable());
+
+        let timed_out = SearchError::Http(HttpError::Timeout(Duration::from_secs(5)));
+        assert!(timed_out.is_retryable());
     }
 }

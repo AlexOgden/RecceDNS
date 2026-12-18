@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::Colorize;
 use indicatif::ProgressBar;
 use tokio::sync::{Mutex, mpsc};
@@ -465,10 +465,9 @@ async fn retrieve_iana_tld_list(
 async fn fetch_and_filter_tld_list() -> Result<Vec<String>> {
     let body_bytes = http::get_bytes(IANA_TLD_URL)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to fetch TLD list: {e}"))?;
+        .context("Failed to fetch TLD list")?;
 
-    let body = std::str::from_utf8(&body_bytes)
-        .map_err(|e| anyhow::anyhow!("TLD response was not valid UTF-8: {e}"))?;
+    let body = std::str::from_utf8(&body_bytes).context("TLD response was not valid UTF-8")?;
 
     let tld_list = body
         .lines()
