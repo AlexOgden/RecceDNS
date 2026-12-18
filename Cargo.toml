@@ -38,6 +38,10 @@ perf = { level = "deny", priority = -1 }
 opt-level = 1
 debug = "line-tables-only"
 
+[profile.test]
+opt-level = 0
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = true
