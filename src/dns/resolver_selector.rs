@@ -18,8 +18,10 @@ pub const DEFAULT_RESOLVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
+const MAX_CACHED_POOLS: usize = 8;
+
 thread_local! {
-    static SWRR_STATE: RefCell<(u64, Vec<i64>)> = const { RefCell::new((0, Vec::new())) };
+    static SWRR_STATE: RefCell<Vec<(u64, Vec<i64>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Stack-allocated buffer that dynamically spills to heap if capacity exceeds `N`.
@@ -94,26 +96,26 @@ impl<T: Copy + Default, const N: usize> SmallList<T, N> {
 #[derive(Debug)]
 pub struct ResolverEntry {
     pub addr: SocketAddr,
-    pub ewma_success_permille: AtomicU32,
-    pub in_flight: AtomicUsize,
-    pub max_in_flight: AtomicUsize,
-    pub ewma_latency_us: AtomicU64,
-    pub consecutive_failures: AtomicUsize,
-    pub cooldown_count: AtomicUsize,
-    pub disabled_until_ms: AtomicU64,
-    pub last_dispatch_us: AtomicU64,
-    pub in_flight_semaphore: Arc<tokio::sync::Semaphore>,
+    ewma_success_permille: AtomicU32,
+    in_flight: AtomicUsize,
+    max_in_flight: usize,
+    ewma_latency_us: AtomicU64,
+    consecutive_failures: AtomicUsize,
+    cooldown_count: AtomicUsize,
+    disabled_until_ms: AtomicU64,
+    last_dispatch_us: AtomicU64,
+    in_flight_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl ResolverEntry {
     #[must_use]
-    pub fn with_max_in_flight(addr: SocketAddr, max_in_flight: usize) -> Self {
+    fn with_max_in_flight(addr: SocketAddr, max_in_flight: usize) -> Self {
         let cap = max_in_flight.max(1);
         Self {
             addr,
             ewma_success_permille: AtomicU32::new(1000),
             in_flight: AtomicUsize::new(0),
-            max_in_flight: AtomicUsize::new(cap),
+            max_in_flight: cap,
             ewma_latency_us: AtomicU64::new(0),
             consecutive_failures: AtomicUsize::new(0),
             cooldown_count: AtomicUsize::new(0),
@@ -125,23 +127,23 @@ impl ResolverEntry {
 
     #[inline]
     #[must_use]
-    pub fn is_disabled(&self, now_ms: u64) -> bool {
+    fn is_disabled(&self, now_ms: u64) -> bool {
         self.disabled_until_ms.load(Ordering::Acquire) > now_ms
     }
 
     #[inline]
     #[must_use]
-    pub fn is_saturated(&self) -> bool {
-        self.in_flight.load(Ordering::Relaxed) >= self.max_in_flight.load(Ordering::Relaxed)
+    fn is_saturated(&self) -> bool {
+        self.in_flight.load(Ordering::Relaxed) >= self.max_in_flight
     }
 
-    pub fn disable(&self, until_ms: u64) {
+    fn disable(&self, until_ms: u64) {
         self.disabled_until_ms
             .fetch_max(until_ms, Ordering::Release);
     }
 
     #[must_use]
-    pub fn calculate_weight(&self) -> u64 {
+    fn calculate_weight(&self) -> u64 {
         let ewma_us = self.ewma_latency_us.load(Ordering::Relaxed);
         let latency_ms = if ewma_us == 0 {
             50
@@ -197,7 +199,7 @@ impl ResolverEntry {
                 });
     }
 
-    pub fn record_failure(&self, threshold: usize) -> Option<usize> {
+    fn record_failure(&self, threshold: usize) -> Option<usize> {
         let _ =
             self.ewma_success_permille
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -224,7 +226,7 @@ impl ResolverEntry {
         }
     }
 
-    pub fn schedule_pacing(&self, now_us: u64, interval_us: u64) -> u64 {
+    fn schedule_pacing(&self, now_us: u64, interval_us: u64) -> u64 {
         let mut current = self.last_dispatch_us.load(Ordering::Relaxed);
         loop {
             let scheduled = current.max(now_us);
@@ -246,7 +248,7 @@ impl ResolverEntry {
 #[derive(Debug)]
 pub struct ResolverPermit {
     entry: Arc<ResolverEntry>,
-    _semaphore_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _semaphore_permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl ResolverPermit {
@@ -254,7 +256,7 @@ impl ResolverPermit {
         entry.in_flight.fetch_add(1, Ordering::Relaxed);
         Self {
             entry,
-            _semaphore_permit: Some(permit),
+            _semaphore_permit: permit,
         }
     }
 }
@@ -333,7 +335,7 @@ impl ResolverPool {
     pub fn for_transport(
         resolvers: Vec<SocketAddr>,
         use_random: bool,
-        protocol: &crate::network::types::TransportProtocol,
+        protocol: crate::network::types::TransportProtocol,
     ) -> Self {
         let max_in_flight = match protocol {
             crate::network::types::TransportProtocol::UDP => Self::DEFAULT_MAX_IN_FLIGHT,
@@ -459,11 +461,22 @@ impl ResolverPool {
         let pool_id = self.inner.pool_id;
 
         SWRR_STATE.with(|cell| {
-            let mut state = cell.borrow_mut();
-            if state.0 != pool_id || state.1.len() != entry_count {
-                state.0 = pool_id;
-                state.1.clear();
-                state.1.resize(entry_count, 0);
+            let mut cache = cell.borrow_mut();
+            if let Some(pos) = cache.iter().position(|(id, _)| *id == pool_id) {
+                if pos != 0 {
+                    cache[..=pos].rotate_right(1);
+                }
+            } else {
+                if cache.len() >= MAX_CACHED_POOLS {
+                    cache.pop();
+                }
+                cache.insert(0, (pool_id, vec![0; entry_count]));
+            }
+
+            let weights = &mut cache[0].1;
+            if weights.len() != entry_count {
+                weights.clear();
+                weights.resize(entry_count, 0);
             }
 
             let mut total_weight: i64 = 0;
@@ -473,19 +486,20 @@ impl ResolverPool {
             for &idx in candidate_indices {
                 let weight = i64::try_from(self.inner.entries[idx].calculate_weight()).unwrap_or(1);
                 total_weight = total_weight.saturating_add(weight);
-                state.1[idx] = state.1[idx].saturating_add(weight);
-                if state.1[idx] > max_current_weight {
-                    max_current_weight = state.1[idx];
+                weights[idx] = weights[idx].saturating_add(weight);
+                if weights[idx] > max_current_weight {
+                    max_current_weight = weights[idx];
                     best_idx = Some(idx);
                 }
             }
 
-            if let Some(chosen_idx) = best_idx {
-                state.1[chosen_idx] = state.1[chosen_idx].saturating_sub(total_weight);
-                Some(Arc::clone(&self.inner.entries[chosen_idx]))
-            } else {
-                self.fallback_entry()
-            }
+            best_idx.map_or_else(
+                || self.fallback_entry(),
+                |chosen_idx| {
+                    weights[chosen_idx] = weights[chosen_idx].saturating_sub(total_weight);
+                    Some(Arc::clone(&self.inner.entries[chosen_idx]))
+                },
+            )
         })
     }
 
@@ -676,8 +690,7 @@ impl ResolverPool {
         self.inner
             .entries
             .iter()
-            .map(|entry| entry.max_in_flight.load(Ordering::Relaxed))
-            .sum()
+            .fold(0usize, |acc, entry| acc.saturating_add(entry.max_in_flight))
     }
 
     #[cfg(test)]
@@ -1248,7 +1261,7 @@ mod tests {
         let addr = resolver("1.1.1.1");
 
         {
-            let udp_pool = ResolverPool::for_transport(vec![addr], false, &TransportProtocol::UDP);
+            let udp_pool = ResolverPool::for_transport(vec![addr], false, TransportProtocol::UDP);
             let mut udp_permits = Vec::with_capacity(ResolverPool::DEFAULT_MAX_IN_FLIGHT);
             for _ in 0..ResolverPool::DEFAULT_MAX_IN_FLIGHT {
                 udp_permits.push(udp_pool.try_acquire_permit(addr).unwrap());
@@ -1257,7 +1270,7 @@ mod tests {
             assert!(udp_pool.try_acquire_permit(addr).is_none());
         }
 
-        let tcp_pool = ResolverPool::for_transport(vec![addr], false, &TransportProtocol::TCP);
+        let tcp_pool = ResolverPool::for_transport(vec![addr], false, TransportProtocol::TCP);
         let mut tcp_permits = Vec::with_capacity(MAX_TCP_CONNECTIONS_PER_RESOLVER);
         for _ in 0..MAX_TCP_CONNECTIONS_PER_RESOLVER {
             tcp_permits.push(tcp_pool.try_acquire_permit(addr).unwrap());
@@ -1303,5 +1316,32 @@ mod tests {
         assert_eq!(trips.load(Ordering::Relaxed), 3);
         assert_eq!(entry.cooldown_count.load(Ordering::Relaxed), 3);
         assert_eq!(entry.consecutive_failures.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_interleaved_pools_preserve_independent_swrr_state() {
+        let r1 = resolver("1.1.1.1");
+        let r2 = resolver("8.8.8.8");
+        let pool_a = ResolverPool::new(vec![r1, r2], false);
+        let pool_b = ResolverPool::new(vec![r1, r2], false);
+
+        // Give pool_a weights [4, 2] (SWRR sequence: r1, r2, r1).
+        pool_a.record_success_with_latency(r1, Duration::from_millis(250));
+        pool_a.record_success_with_latency(r2, Duration::from_millis(500));
+
+        // Give pool_b weights [2, 4] (SWRR sequence: r2, r1, r2).
+        pool_b.record_success_with_latency(r1, Duration::from_millis(500));
+        pool_b.record_success_with_latency(r2, Duration::from_millis(250));
+
+        // If SWRR_STATE overwrote across pools, each select would reset to [0, 0] and pick r1/r2 forever.
+        let mut a_picks = Vec::new();
+        let mut b_picks = Vec::new();
+        for _ in 0..3 {
+            a_picks.push(pool_a.select().unwrap());
+            b_picks.push(pool_b.select().unwrap());
+        }
+
+        assert_eq!(a_picks, vec![r1, r2, r1]);
+        assert_eq!(b_picks, vec![r2, r1, r2]);
     }
 }

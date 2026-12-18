@@ -59,8 +59,8 @@ async fn initialize_dns_resolvers(cmd_args: &cli::CommandArgs) -> Result<Vec<Soc
     }
 
     network::check::initialize_resolvers(
-        cmd_args.dns_resolvers.as_deref(),
-        &cmd_args.transport_protocol,
+        cmd_args.dns_resolvers.as_ref(),
+        cmd_args.transport_protocol,
         network::check::ResolverInitOptions {
             no_dns_check: cmd_args.no_dns_check,
             no_public_fallback: cmd_args.no_public_fallback,

@@ -3,7 +3,6 @@ use std::{
     collections::HashSet,
     fmt::Write as _,
     net::SocketAddr,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -44,7 +43,6 @@ const DEFAULT_QUERY_TYPES: &[QueryType] = &[QueryType::A, QueryType::AAAA];
 
 type TldResult = Result<(String, SocketAddr, Vec<ResourceRecord>), (String, SocketAddr, DnsError)>;
 
-#[derive(Clone)]
 struct TldContext {
     lookup: LookupContext,
     base_domain: String,
@@ -154,12 +152,12 @@ fn build_tld_context(
     let resolver_pool = Arc::new(ResolverPool::for_transport(
         dns_resolver_list.to_vec(),
         cmd_args.use_random,
-        &cmd_args.transport_protocol,
+        cmd_args.transport_protocol,
     ));
     let lookup = LookupContext::new(
         pool.clone(),
         resolver_pool,
-        cmd_args.transport_protocol.clone(),
+        cmd_args.transport_protocol,
         cmd_args.delay.clone(),
         QueryPlan::new(query_types),
         !cmd_args.no_recursion,
@@ -401,7 +399,7 @@ async fn get_tld_list(
     interrupted: &InterruptHandle,
 ) -> Result<Vec<String>> {
     if let Some(wordlist_path) = &cmd_args.wordlist {
-        let path = PathBuf::from(wordlist_path);
+        let path = wordlist_path.clone();
         let raw_lines = tokio::task::spawn_blocking(move || wordlist::read_raw_lines(&path))
             .await
             .map_err(|e| anyhow::anyhow!("Failed to read TLD wordlist task: {e}"))??;
@@ -509,6 +507,7 @@ mod tests {
     use crate::io::packet_buffer::PacketBuffer;
     use clap::Parser;
     use std::net::Ipv4Addr;
+    use std::path::PathBuf;
 
     struct FileCleanup(PathBuf);
     impl Drop for FileCleanup {

@@ -1,8 +1,8 @@
 use thiserror::Error;
 
-pub const INLINE_PACKET_SIZE: usize = 512;
-pub const MAX_PACKET_SIZE: usize = 65_535;
-pub const MAX_QNAME_WIRE_LEN: usize = 255;
+const INLINE_PACKET_SIZE: usize = 512;
+const MAX_PACKET_SIZE: usize = 65_535;
+const MAX_QNAME_WIRE_LEN: usize = 255;
 const MAX_QNAME_JUMPS: usize = 128;
 const DNS_HEADER_LEN: usize = 12;
 const MAX_QNAME_LENGTH: usize = 253;

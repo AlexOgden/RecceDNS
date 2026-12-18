@@ -3,7 +3,7 @@ use std::{
     fmt::Write as _,
     io::{self, IsTerminal},
     net::SocketAddr,
-    path::PathBuf,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -42,7 +42,6 @@ use crate::{
 type SubdomainResult =
     Result<(String, SocketAddr, Vec<ResourceRecord>), (String, SocketAddr, DnsError)>;
 
-#[derive(Clone)]
 struct SubdomainContext {
     lookup: LookupContext,
     target: String,
@@ -222,10 +221,7 @@ async fn build_mutator(
         let rules = cmd_args.mutate_rules.clone();
         let words = cmd_args.mutate_words.clone();
         let engine = tokio::task::spawn_blocking(move || {
-            crate::modes::mutator::MutationEngine::new(
-                rules.as_deref().map(std::path::Path::new),
-                words.as_deref().map(std::path::Path::new),
-            )
+            crate::modes::mutator::MutationEngine::new(rules.as_deref(), words.as_deref())
         })
         .await
         .map_err(|e| anyhow!("Failed to load mutation engine task: {e}"))??;
@@ -248,12 +244,12 @@ fn build_subdomain_context(
     let resolver_pool = Arc::new(ResolverPool::for_transport(
         dns_resolver_list.to_vec(),
         cmd_args.use_random,
-        &cmd_args.transport_protocol,
+        cmd_args.transport_protocol,
     ));
     let lookup = LookupContext::new(
         pool.clone(),
         resolver_pool,
-        cmd_args.transport_protocol.clone(),
+        cmd_args.transport_protocol,
         cmd_args.delay.clone(),
         QueryPlan::new(query_types),
         !cmd_args.no_recursion,
@@ -267,24 +263,24 @@ fn build_subdomain_context(
     })
 }
 
-async fn count_wordlist_lines(quiet: bool, path: &str) -> u64 {
+async fn count_wordlist_lines(quiet: bool, path: &Path) -> u64 {
     if quiet {
         return 0;
     }
-    let path_owned = path.to_owned();
+    let path_owned = path.to_path_buf();
     tokio::task::spawn_blocking(move || wordlist::count_lines(&path_owned).unwrap_or(0))
         .await
         .unwrap_or(0)
 }
 
 async fn spawn_wordlist_feeder(
-    wordlist_path: &str,
+    wordlist_path: &Path,
     target: &str,
     slot_limit: usize,
     quiet: bool,
     interrupted: &InterruptHandle,
 ) -> Result<(mpsc::Receiver<String>, JoinHandle<()>)> {
-    let path = PathBuf::from(wordlist_path);
+    let path = wordlist_path.to_path_buf();
     let stream = tokio::task::spawn_blocking(move || wordlist::stream_subdomain_list(&path))
         .await
         .map_err(|e| anyhow!("Failed to open wordlist task: {e}"))??;
@@ -937,6 +933,7 @@ mod tests {
     use clap::Parser;
     use std::io::Write;
     use std::net::Ipv4Addr;
+    use std::path::PathBuf;
 
     struct FileCleanup(PathBuf);
     impl Drop for FileCleanup {

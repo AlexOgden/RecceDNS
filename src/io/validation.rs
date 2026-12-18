@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use crate::dns::DEFAULT_DNS_PORT;
@@ -9,6 +9,12 @@ use crate::network::check;
 
 const MAX_LABEL_LENGTH: usize = 63;
 const MAX_DOMAIN_LENGTH: usize = 253;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolverSourceArg {
+    File(PathBuf),
+    Inline(Vec<SocketAddr>),
+}
 
 pub fn is_valid_domain_label(label: &str) -> bool {
     let bytes = label.as_bytes();
@@ -131,11 +137,11 @@ pub fn validate_target(input: &str) -> Result<String> {
     Err(anyhow!("Invalid input: {input}"))
 }
 
-pub fn validate_dns_resolvers(servers: &str) -> Result<String> {
+pub fn validate_dns_resolvers(servers: &str) -> Result<ResolverSourceArg> {
     let servers = servers.trim();
     let path = Path::new(servers);
     if path.is_file() {
-        return Ok(servers.to_string());
+        return Ok(ResolverSourceArg::File(path.to_path_buf()));
     }
     if path.is_dir() {
         return Err(anyhow!(
@@ -163,11 +169,14 @@ pub fn validate_dns_resolvers(servers: &str) -> Result<String> {
         return Err(anyhow!("No DNS resolvers provided."));
     }
 
-    let invalid: Vec<String> = server_list
-        .iter()
-        .filter(|server| validate_ipv4(server).is_err())
-        .cloned()
-        .collect();
+    let mut parsed = Vec::with_capacity(server_list.len());
+    let mut invalid = Vec::new();
+    for server in server_list {
+        match parse_ipv4_with_port(&server) {
+            Ok(addr) => parsed.push(addr),
+            Err(_) => invalid.push(server),
+        }
+    }
 
     ensure!(
         invalid.is_empty(),
@@ -175,7 +184,7 @@ pub fn validate_dns_resolvers(servers: &str) -> Result<String> {
         invalid.join(", ")
     );
 
-    Ok(server_list.join(","))
+    Ok(ResolverSourceArg::Inline(parsed))
 }
 
 /// Parses an IPv4 address with an optional port.
@@ -204,17 +213,16 @@ pub fn parse_ipv4_with_port(input: &str) -> Result<SocketAddr> {
 }
 
 /// Validates an IPv4 address with an optional port, returning the original string.
+#[cfg(test)]
 pub fn validate_ipv4(input: &str) -> Result<String> {
     parse_ipv4_with_port(input)?;
     Ok(input.trim().to_string())
 }
 
 #[cfg(test)]
-pub use crate::network::check::dedup_resolvers;
-
-#[cfg(test)]
 mod test {
     use super::*;
+    use crate::network::check::dedup_resolvers;
 
     #[test]
     fn valid_ipv4() {
@@ -295,11 +303,20 @@ mod test {
         assert!(validate_ipv4("192.0.2.abc").is_err());
     }
 
+    fn inline_addrs(addrs: &[&str]) -> ResolverSourceArg {
+        ResolverSourceArg::Inline(
+            addrs
+                .iter()
+                .map(|s| parse_ipv4_with_port(s).unwrap())
+                .collect(),
+        )
+    }
+
     #[test]
     fn valid_dns_resolver_list() {
         assert_eq!(
             validate_dns_resolvers("192.0.2.1,8.8.8.8").unwrap(),
-            "192.0.2.1,8.8.8.8"
+            inline_addrs(&["192.0.2.1", "8.8.8.8"])
         );
     }
 
@@ -307,12 +324,12 @@ mod test {
     fn valid_dns_resolver_list_with_ports() {
         assert_eq!(
             validate_dns_resolvers("192.0.2.1:5353,8.8.8.8:853").unwrap(),
-            "192.0.2.1:5353,8.8.8.8:853"
+            inline_addrs(&["192.0.2.1:5353", "8.8.8.8:853"])
         );
         // Mixed: some with ports, some without
         assert_eq!(
             validate_dns_resolvers("192.0.2.1,8.8.8.8:853").unwrap(),
-            "192.0.2.1,8.8.8.8:853"
+            inline_addrs(&["192.0.2.1", "8.8.8.8:853"])
         );
     }
 
@@ -549,25 +566,28 @@ mod test {
         // Should handle whitespace around IPs
         assert_eq!(
             validate_dns_resolvers("8.8.8.8 , 1.1.1.1").unwrap(),
-            "8.8.8.8,1.1.1.1"
+            inline_addrs(&["8.8.8.8", "1.1.1.1"])
         );
         // With ports
         assert_eq!(
             validate_dns_resolvers("8.8.8.8:53 , 1.1.1.1:5353").unwrap(),
-            "8.8.8.8:53,1.1.1.1:5353"
+            inline_addrs(&["8.8.8.8:53", "1.1.1.1:5353"])
         );
     }
 
     #[test]
     fn dns_resolver_single() {
-        assert_eq!(validate_dns_resolvers("8.8.8.8").unwrap(), "8.8.8.8");
+        assert_eq!(
+            validate_dns_resolvers("8.8.8.8").unwrap(),
+            inline_addrs(&["8.8.8.8"])
+        );
     }
 
     #[test]
     fn dns_resolver_single_with_port() {
         assert_eq!(
             validate_dns_resolvers("8.8.8.8:5353").unwrap(),
-            "8.8.8.8:5353"
+            inline_addrs(&["8.8.8.8:5353"])
         );
     }
 
@@ -611,10 +631,10 @@ mod test {
     #[test]
     fn test_validate_dns_resolvers_with_comments() {
         let res = validate_dns_resolvers("8.8.8.8 # google\n1.1.1.1 // cloudflare").unwrap();
-        assert_eq!(res, "8.8.8.8,1.1.1.1");
+        assert_eq!(res, inline_addrs(&["8.8.8.8", "1.1.1.1"]));
 
         let with_slash_comment = validate_dns_resolvers("1.1.1.1 # primary/backup").unwrap();
-        assert_eq!(with_slash_comment, "1.1.1.1");
+        assert_eq!(with_slash_comment, inline_addrs(&["1.1.1.1"]));
     }
 
     #[test]

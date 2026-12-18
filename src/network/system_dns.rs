@@ -6,13 +6,31 @@ use crate::{dns::DEFAULT_DNS_PORT, network::check::dedup_resolvers};
 
 /// Built-in public IPv4 resolvers used as fallback when `-d` is omitted
 /// and system resolvers are unavailable or fail health checks.
-const DEFAULT_PUBLIC_RESOLVER_IPS: [Ipv4Addr; 6] = [
-    Ipv4Addr::new(1, 1, 1, 1),
-    Ipv4Addr::new(1, 0, 0, 1),
-    Ipv4Addr::new(8, 8, 8, 8),
-    Ipv4Addr::new(8, 8, 4, 4),
-    Ipv4Addr::new(9, 9, 9, 9),
-    Ipv4Addr::new(149, 112, 112, 112),
+const DEFAULT_PUBLIC_RESOLVERS: [SocketAddr; 6] = [
+    SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(1, 1, 1, 1),
+        DEFAULT_DNS_PORT,
+    )),
+    SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(1, 0, 0, 1),
+        DEFAULT_DNS_PORT,
+    )),
+    SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(8, 8, 8, 8),
+        DEFAULT_DNS_PORT,
+    )),
+    SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(8, 8, 4, 4),
+        DEFAULT_DNS_PORT,
+    )),
+    SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(9, 9, 9, 9),
+        DEFAULT_DNS_PORT,
+    )),
+    SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::new(149, 112, 112, 112),
+        DEFAULT_DNS_PORT,
+    )),
 ];
 
 /// Origin of automatically discovered default DNS resolvers.
@@ -31,11 +49,8 @@ pub struct DiscoveredResolvers {
 
 /// Returns the built-in public IPv4 DNS resolvers on port 53.
 #[must_use]
-pub fn default_public_resolvers() -> Vec<SocketAddr> {
-    DEFAULT_PUBLIC_RESOLVER_IPS
-        .iter()
-        .map(|&ip| SocketAddr::V4(SocketAddrV4::new(ip, DEFAULT_DNS_PORT)))
-        .collect()
+pub const fn default_public_resolvers() -> &'static [SocketAddr] {
+    &DEFAULT_PUBLIC_RESOLVERS
 }
 
 /// Parses IPv4 `nameserver` entries from `resolv.conf`-formatted text.
@@ -47,7 +62,7 @@ pub fn default_public_resolvers() -> Vec<SocketAddr> {
 /// - Preserves order and removes duplicates.
 #[cfg(any(unix, test))]
 #[must_use]
-pub fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
+fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
     let mut resolvers = Vec::new();
 
     for line in contents.lines() {
@@ -128,7 +143,7 @@ where
 /// - Unix (Linux/macOS): reads `/etc/resolv.conf`.
 /// - Windows: queries active network adapters via `ipconfig::get_adapters()`.
 #[must_use]
-pub fn discover_system_resolvers() -> Vec<SocketAddr> {
+fn discover_system_resolvers() -> Vec<SocketAddr> {
     #[cfg(unix)]
     {
         std::fs::read_to_string("/etc/resolv.conf")
@@ -172,7 +187,7 @@ fn choose_default_resolvers(
     } else {
         Some(DiscoveredResolvers {
             source: ResolverSource::PublicFallback,
-            resolvers: default_public_resolvers(),
+            resolvers: default_public_resolvers().to_vec(),
         })
     }
 }
@@ -244,7 +259,7 @@ nameserver 127.0.0.53
 
     #[test]
     fn test_default_public_resolvers_valid_and_unique() {
-        let mut resolvers = default_public_resolvers();
+        let mut resolvers = default_public_resolvers().to_vec();
         assert_eq!(resolvers.len(), 6);
         assert!(
             resolvers

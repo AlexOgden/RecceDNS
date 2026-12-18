@@ -1,17 +1,17 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use clap::{Parser, ValueEnum};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use super::validation::{self, validate_dns_resolvers};
+use super::validation::{self, ResolverSourceArg, validate_dns_resolvers};
 use crate::{dns::protocol::QueryType, network::types::TransportProtocol, timing::delay::Delay};
 
 pub const PROGRESS_TICK_CHARS: &str = "/|\\- ";
 pub const MAX_THREADS: usize = 1024;
 
 /// Operation modes for the program
-#[derive(ValueEnum, Clone, Debug, PartialEq, Eq)]
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationMode {
     #[value(name = "b")]
     BasicEnumeration,
@@ -46,7 +46,7 @@ pub struct CommandArgs {
     /// IPv4 address(es) of DNS resolver(s) (comma-separated) or path to a resolver file.
     /// When omitted, auto-detects OS IPv4 resolvers with built-in public fallback.
     #[arg(short, long, value_parser = validate_dns_resolvers, required = false, env = "RECCEDNS_DNS_RESOLVERS")]
-    pub dns_resolvers: Option<String>,
+    pub dns_resolvers: Option<ResolverSourceArg>,
 
     /// Transport protocol to use for DNS queries
     #[arg(short = 'p', long = "protocol", value_enum, default_value_t = TransportProtocol::UDP, required = false, ignore_case = true, env = "RECCEDNS_PROTOCOL")]
@@ -54,15 +54,15 @@ pub struct CommandArgs {
 
     /// Path to subdomain wordlist
     #[arg(short, long, required = false, env = "RECCEDNS_WORDLIST")]
-    pub wordlist: Option<String>,
+    pub wordlist: Option<PathBuf>,
 
     /// Path to a mutation rules file (e.g. hashcat-style simple rules)
     #[arg(long, required = false, env = "RECCEDNS_MUTATE_RULES")]
-    pub mutate_rules: Option<String>,
+    pub mutate_rules: Option<PathBuf>,
 
     /// Path to a mutation wordlist for placeholders
     #[arg(long, required = false, env = "RECCEDNS_MUTATE_WORDS")]
-    pub mutate_words: Option<String>,
+    pub mutate_words: Option<PathBuf>,
 
     /// Enable mutation engine with default rules and words
     #[arg(short = 'M', long, default_value_t = false, env = "RECCEDNS_MUTATE")]
@@ -106,7 +106,7 @@ pub struct CommandArgs {
 
     /// Path of output file to write JSON results to. Extension is optional.
     #[arg(long, required = false, env = "RECCEDNS_JSON_OUTPUT")]
-    pub json: Option<String>,
+    pub json: Option<PathBuf>,
 
     /// Don't print results to the console, only write to the output file
     #[arg(short = 'Q', long, required = false, env = "RECCEDNS_QUIET")]
@@ -190,12 +190,12 @@ impl CommandArgs {
         }
 
         if let Some(json_path) = &self.json {
-            let trimmed = json_path.trim();
-            if trimmed.is_empty()
-                || trimmed.ends_with('/')
-                || trimmed.ends_with('\\')
-                || std::path::Path::new(trimmed).is_dir()
-            {
+            let empty_or_trailing_sep = json_path.as_os_str().is_empty()
+                || json_path.to_str().is_some_and(|s| {
+                    let trimmed = s.trim();
+                    trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\')
+                });
+            if empty_or_trailing_sep || json_path.is_dir() {
                 return Err(
                     "The argument '--json <OUTPUT_FILE>' must be a valid file path".to_string(),
                 );
@@ -401,9 +401,26 @@ mod tests {
         .unwrap();
         assert!(domain_for_reverse.validate().is_err());
 
-        let empty_json =
+        assert!(
             CommandArgs::try_parse_from(["reccedns", "-m", "c", "-t", "example.com", "--json", ""])
-                .unwrap();
-        assert!(empty_json.validate().is_err());
+                .is_err()
+        );
+
+        for invalid_json in ["   ", "out/", "src"] {
+            let bad_json = CommandArgs::try_parse_from([
+                "reccedns",
+                "-m",
+                "c",
+                "-t",
+                "example.com",
+                "--json",
+                invalid_json,
+            ])
+            .unwrap();
+            assert!(
+                bad_json.validate().is_err(),
+                "Expected invalid json path '{invalid_json}' to fail validate()"
+            );
+        }
     }
 }

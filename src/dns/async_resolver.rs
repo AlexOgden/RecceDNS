@@ -276,7 +276,7 @@ fn format_query_domain(domain: &str, query_type: QueryType) -> Cow<'_, str> {
             return Cow::Owned(crate::network::util::ipv4_to_ptr(ipv4));
         }
         if let Ok(ipv6) = domain.parse::<Ipv6Addr>() {
-            return Cow::Owned(crate::network::util::ipv6_to_ptr(&ipv6));
+            return Cow::Owned(crate::network::util::ipv6_to_ptr(ipv6));
         }
     }
     Cow::Borrowed(domain)

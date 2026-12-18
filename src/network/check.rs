@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    fmt::Write as _,
     net::SocketAddr,
     path::Path,
     time::{Duration, Instant},
@@ -14,7 +15,10 @@ use tokio::task::JoinSet;
 
 use crate::{
     dns::{DEFAULT_DNS_PORT, async_resolver::AsyncResolver, protocol::QueryType},
-    io::{cli::PROGRESS_TICK_CHARS, validation::parse_ipv4_with_port},
+    io::{
+        cli::PROGRESS_TICK_CHARS,
+        validation::{ResolverSourceArg, parse_ipv4_with_port},
+    },
     log_error, log_info, log_success, log_warn,
     network::{
         system_dns::{self, ResolverSource},
@@ -30,7 +34,7 @@ const MAX_CONCURRENT_CHECKS: usize = 256;
 
 /// Outcome of probing a single DNS resolver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckOutcome {
+enum CheckOutcome {
     Ok,
     Hijacking,
     NoResponse,
@@ -38,18 +42,18 @@ pub enum CheckOutcome {
 
 /// Statistics collected during DNS resolver health checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ResolverCheckStats {
-    pub total: usize,
-    pub working: usize,
-    pub failed: usize,
-    pub hijacked: usize,
-    pub no_response: usize,
-    pub duration: Duration,
+struct ResolverCheckStats {
+    total: usize,
+    working: usize,
+    failed: usize,
+    hijacked: usize,
+    no_response: usize,
+    duration: Duration,
 }
 
 impl ResolverCheckStats {
     #[must_use]
-    pub const fn new(total: usize) -> Self {
+    const fn new(total: usize) -> Self {
         Self {
             total,
             working: 0,
@@ -60,7 +64,46 @@ impl ResolverCheckStats {
         }
     }
 
-    pub const fn record(&mut self, outcome: CheckOutcome) {
+    #[cfg(test)]
+    #[must_use]
+    const fn total(&self) -> usize {
+        self.total
+    }
+
+    #[must_use]
+    const fn working(&self) -> usize {
+        self.working
+    }
+
+    #[must_use]
+    const fn failed(&self) -> usize {
+        self.failed
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    const fn hijacked(&self) -> usize {
+        self.hijacked
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    const fn no_response(&self) -> usize {
+        self.no_response
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    const fn duration(&self) -> Duration {
+        self.duration
+    }
+
+    #[must_use]
+    const fn all_operational(&self) -> bool {
+        self.failed == 0 && self.working == self.total
+    }
+
+    const fn record(&mut self, outcome: CheckOutcome) {
         match outcome {
             CheckOutcome::Ok => self.working += 1,
             CheckOutcome::Hijacking => {
@@ -77,7 +120,7 @@ impl ResolverCheckStats {
     /// Calculates operational resolver percentage.
     #[must_use]
     #[allow(clippy::cast_precision_loss)] // Total resolver count fits comfortably within 53-bit mantissa.
-    pub fn success_rate(&self) -> f64 {
+    fn success_rate(&self) -> f64 {
         if self.total == 0 {
             0.0
         } else {
@@ -87,7 +130,7 @@ impl ResolverCheckStats {
 
     /// Formats a concise colored breakdown of failure reasons.
     #[must_use]
-    pub fn format_failure_details(&self) -> String {
+    fn format_failure_details(&self) -> String {
         match (self.no_response, self.hijacked) {
             (nr, hj) if nr > 0 && hj > 0 => format!(
                 "{} no response, {} NXDOMAIN hijacking",
@@ -101,12 +144,12 @@ impl ResolverCheckStats {
     }
 
     /// Prints a concise, colored summary of resolver check results.
-    pub fn print_summary(&self) {
+    fn print_summary(&self) {
         if self.total == 0 {
             return;
         }
 
-        if self.failed == 0 {
+        if self.all_operational() {
             if self.total == 1 {
                 log_success!(format!(
                     "DNS Resolver: {} in {:.2?}",
@@ -176,16 +219,20 @@ pub fn parse_resolver_list(input: &str) -> Vec<String> {
 
 /// Parses resolver entries directly into `SocketAddr`s without intermediate `String` allocations.
 /// Handles multi-line input, comma-separated entries, comments (`#` or `//`), and whitespace.
-pub fn parse_resolvers_str(input: &str) -> Result<Vec<SocketAddr>> {
+fn parse_resolvers_str(input: &str) -> Result<Vec<SocketAddr>> {
     iter_resolver_entries(input)
         .map(parse_ipv4_with_port)
         .collect()
 }
 
 /// Loads resolver entries from a file and parses them directly into `SocketAddr`s.
-pub fn load_resolvers_from_file(path: &str) -> Result<Vec<SocketAddr>> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow!("Failed to read DNS resolvers file '{path}': {e}"))?;
+fn load_resolvers_from_file(path: &Path) -> Result<Vec<SocketAddr>> {
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        anyhow!(
+            "Failed to read DNS resolvers file '{}': {e}",
+            path.display()
+        )
+    })?;
     parse_resolvers_str(&content)
 }
 
@@ -199,29 +246,12 @@ pub fn dedup_resolvers(resolvers: &mut Vec<SocketAddr>) -> usize {
     original_len - resolvers.len()
 }
 
-/// Loads and parses DNS resolvers from a file path or comma-separated string,
-/// parses each address with an optional port, and deduplicates the list in-place.
+/// Loads and parses DNS resolvers from a comma-separated string
+/// and deduplicates the list in-place.
 #[cfg(test)]
-pub fn load_resolvers(input: &str) -> Result<Vec<SocketAddr>> {
-    load_resolvers_with_quiet(input, false)
-}
-
-fn load_resolvers_with_quiet(input: &str, quiet: bool) -> Result<Vec<SocketAddr>> {
-    let input = input.trim();
-    let mut resolvers = if Path::new(input).is_file() {
-        load_resolvers_from_file(input)?
-    } else {
-        parse_resolvers_str(input)?
-    };
-
-    let duplicates = dedup_resolvers(&mut resolvers);
-    if duplicates > 0 && !quiet {
-        log_info!(format!(
-            "Removed {duplicates} duplicate DNS resolver(s), {} remaining",
-            resolvers.len()
-        ));
-    }
-
+fn load_resolvers(input: &str) -> Result<Vec<SocketAddr>> {
+    let mut resolvers = parse_resolvers_str(input.trim())?;
+    let _ = dedup_resolvers(&mut resolvers);
     Ok(resolvers)
 }
 
@@ -237,7 +267,7 @@ fn generate_random_domain() -> String {
 async fn check_nxdomain_hijacking(
     resolver_pool: &AsyncResolver,
     server_address: SocketAddr,
-    transport_protocol: &TransportProtocol,
+    transport_protocol: TransportProtocol,
 ) -> bool {
     let random_domain = generate_random_domain();
     resolver_pool
@@ -245,7 +275,7 @@ async fn check_nxdomain_hijacking(
             server_address,
             &random_domain,
             &QueryType::A,
-            transport_protocol,
+            &transport_protocol,
             true,
         )
         .await
@@ -256,14 +286,14 @@ async fn check_nxdomain_hijacking(
 async fn check_resolver(
     resolver_pool: &AsyncResolver,
     server: SocketAddr,
-    transport_protocol: &TransportProtocol,
+    transport_protocol: TransportProtocol,
 ) -> CheckOutcome {
     let root_server_letter = rand::rng().random_range(b'a'..=b'm') as char;
     let domain = format!("{root_server_letter}.{ROOT_SERVER}");
 
     let (hijacking, normal_query) = tokio::join!(
         check_nxdomain_hijacking(resolver_pool, server, transport_protocol),
-        resolver_pool.resolve(server, &domain, &QueryType::A, transport_protocol, true),
+        resolver_pool.resolve(server, &domain, &QueryType::A, &transport_protocol, true),
     );
 
     if hijacking {
@@ -293,9 +323,9 @@ fn create_resolver_progress_bar(total: usize) -> ProgressBar {
 
 /// Checks all resolvers concurrently, displaying an active progress bar when not quiet,
 /// and returns the operational resolvers along with the check statistics.
-pub async fn check_dns_resolvers_with_stats(
+async fn check_dns_resolvers_with_stats(
     dns_resolvers: &[SocketAddr],
-    transport_protocol: &TransportProtocol,
+    transport_protocol: TransportProtocol,
     quiet: bool,
 ) -> Result<(Vec<SocketAddr>, ResolverCheckStats)> {
     if dns_resolvers.is_empty() {
@@ -317,9 +347,8 @@ pub async fn check_dns_resolvers_with_stats(
     for _ in 0..initial_batch {
         if let Some((index, server)) = iter.next() {
             let pool = resolver_pool.clone();
-            let proto = transport_protocol.clone();
             tasks.spawn(async move {
-                let outcome = check_resolver(&pool, server, &proto).await;
+                let outcome = check_resolver(&pool, server, transport_protocol).await;
                 (index, server, outcome)
             });
         }
@@ -352,17 +381,16 @@ pub async fn check_dns_resolvers_with_stats(
             let label = if total == 1 { "resolver" } else { "resolvers" };
             pb.set_message(format!(
                 "Checking {label} ({} operational, {} failed)",
-                stats.working.to_string().green(),
-                stats.failed.to_string().red()
+                stats.working().to_string().green(),
+                stats.failed().to_string().red()
             ));
             pb.inc(1);
         }
 
         if let Some((index, server)) = iter.next() {
             let pool = resolver_pool.clone();
-            let proto = transport_protocol.clone();
             tasks.spawn(async move {
-                let outcome = check_resolver(&pool, server, &proto).await;
+                let outcome = check_resolver(&pool, server, transport_protocol).await;
                 (index, server, outcome)
             });
         }
@@ -387,9 +415,9 @@ pub async fn check_dns_resolvers_with_stats(
 
 /// Checks all resolvers concurrently with a progress bar, reports stats to stdout when not quiet,
 /// and returns the working resolvers in their original order.
-pub async fn check_dns_resolvers(
+async fn check_dns_resolvers(
     dns_resolvers: &[SocketAddr],
-    transport_protocol: &TransportProtocol,
+    transport_protocol: TransportProtocol,
     quiet: bool,
 ) -> Result<Vec<SocketAddr>> {
     let (working, stats) =
@@ -402,9 +430,9 @@ pub async fn check_dns_resolvers(
 }
 
 /// Filters working resolvers, skipping the health check if `no_dns_check` is true.
-pub async fn filter_working_resolvers(
+async fn filter_working_resolvers(
     no_dns_check: bool,
-    transport_protocol: &TransportProtocol,
+    transport_protocol: TransportProtocol,
     dns_resolvers: &[SocketAddr],
     quiet: bool,
 ) -> Result<Vec<SocketAddr>> {
@@ -416,7 +444,7 @@ pub async fn filter_working_resolvers(
 }
 
 /// Options controlling DNS resolver discovery, health checks, and fallback behavior.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResolverInitOptions {
     pub no_dns_check: bool,
     pub no_public_fallback: bool,
@@ -424,38 +452,51 @@ pub struct ResolverInitOptions {
 }
 
 fn format_resolver_list(resolvers: &[SocketAddr]) -> String {
-    resolvers
-        .iter()
-        .map(|addr| {
-            if addr.port() == DEFAULT_DNS_PORT {
-                addr.ip().to_string()
-            } else {
-                addr.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out = String::with_capacity(resolvers.len().saturating_mul(17));
+    for (idx, addr) in resolvers.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        if addr.port() == DEFAULT_DNS_PORT {
+            let _ = write!(out, "{}", addr.ip());
+        } else {
+            let _ = write!(out, "{addr}");
+        }
+    }
+    out
 }
 
 /// Full initialization pipeline for DNS resolvers:
-/// - When `dns_resolvers_arg` is `Some`, loads from file or comma-separated string,
-///   parses and deduplicates, checks resolvers concurrently (unless `no_dns_check`),
+/// - When `dns_resolvers_arg` is `Some`, loads from file or inline list,
+///   deduplicates, checks resolvers concurrently (unless `no_dns_check`),
 ///   and never falls back to public resolvers.
 /// - When `dns_resolvers_arg` is `None`, auto-discovers OS IPv4 resolvers and falls back
 ///   to built-in public resolvers if none are found or none are operational (unless
 ///   `no_public_fallback` is set).
 pub async fn initialize_resolvers(
-    dns_resolvers_arg: Option<&str>,
-    transport_protocol: &TransportProtocol,
+    dns_resolvers_arg: Option<&ResolverSourceArg>,
+    transport_protocol: TransportProtocol,
     options: ResolverInitOptions,
 ) -> Result<Vec<SocketAddr>> {
     if let Some(arg) = dns_resolvers_arg {
-        let arg_owned = arg.to_owned();
-        let quiet = options.quiet;
-        let resolvers =
-            tokio::task::spawn_blocking(move || load_resolvers_with_quiet(&arg_owned, quiet))
-                .await
-                .map_err(|e| anyhow!("Resolver loading task failed: {e}"))??;
+        let mut resolvers = match arg {
+            ResolverSourceArg::File(path) => {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || load_resolvers_from_file(&path))
+                    .await
+                    .map_err(|e| anyhow!("Resolver loading task failed: {e}"))??
+            }
+            ResolverSourceArg::Inline(addrs) => addrs.clone(),
+        };
+
+        let duplicates = dedup_resolvers(&mut resolvers);
+        if duplicates > 0 && !options.quiet {
+            log_info!(format!(
+                "Removed {duplicates} duplicate DNS resolver(s), {} remaining",
+                resolvers.len()
+            ));
+        }
+
         ensure!(
             !resolvers.is_empty(),
             "No DNS resolvers provided! At least one resolver must be specified."
@@ -528,12 +569,12 @@ pub async fn initialize_resolvers(
             log_warn!(format!(
                 "System DNS resolvers unavailable; falling back to {} built-in public resolver(s): {}",
                 fallback.len(),
-                format_resolver_list(&fallback)
+                format_resolver_list(fallback)
             ));
         }
 
         working_resolvers =
-            filter_working_resolvers(false, transport_protocol, &fallback, options.quiet).await?;
+            filter_working_resolvers(false, transport_protocol, fallback, options.quiet).await?;
     }
 
     ensure!(
@@ -598,7 +639,7 @@ mod tests {
     fn test_load_resolvers_from_file_with_comments() {
         let tmp = std::env::temp_dir().join(format!("reccedns_test_{}.txt", rand::random::<u32>()));
         std::fs::write(&tmp, "# Test resolvers\n1.1.1.1\n\n8.8.8.8:5353\n// done\n").unwrap();
-        let loaded = load_resolvers_from_file(tmp.to_str().unwrap()).unwrap();
+        let loaded = load_resolvers_from_file(&tmp).unwrap();
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(
             loaded,
@@ -789,9 +830,10 @@ mod tests {
         ));
         std::fs::write(&tmp, "1.1.1.1\n8.8.8.8:5353\n1.1.1.1:53\n").unwrap();
 
+        let source = ResolverSourceArg::File(tmp.clone());
         let loaded = initialize_resolvers(
-            Some(tmp.to_str().unwrap()),
-            &TransportProtocol::UDP,
+            Some(&source),
+            TransportProtocol::UDP,
             ResolverInitOptions {
                 no_dns_check: true,
                 no_public_fallback: false,
@@ -812,7 +854,7 @@ mod tests {
     async fn test_initialize_resolvers_auto_discovery_no_dns_check() {
         let loaded = initialize_resolvers(
             None,
-            &TransportProtocol::UDP,
+            TransportProtocol::UDP,
             ResolverInitOptions {
                 no_dns_check: true,
                 no_public_fallback: false,
@@ -824,6 +866,26 @@ mod tests {
 
         assert_ne!(loaded.len(), 0);
         assert!(loaded.iter().all(SocketAddr::is_ipv4));
+    }
+
+    #[test]
+    fn test_stats_unrecorded_nonzero_total_not_all_operational() {
+        let mut stats = ResolverCheckStats::new(3);
+        assert!(!stats.all_operational());
+        assert_eq!(stats.total(), 3);
+        assert_eq!(stats.hijacked(), 0);
+        assert_eq!(stats.no_response(), 0);
+        assert_eq!(stats.duration(), Duration::ZERO);
+
+        stats.record(CheckOutcome::Ok);
+        stats.record(CheckOutcome::Ok);
+        stats.record(CheckOutcome::Ok);
+        assert!(stats.all_operational());
+
+        let mut partial = ResolverCheckStats::new(2);
+        partial.record(CheckOutcome::Ok);
+        partial.record(CheckOutcome::NoResponse);
+        assert!(!partial.all_operational());
     }
 
     #[test]

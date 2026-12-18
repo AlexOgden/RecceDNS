@@ -53,11 +53,10 @@ pub const fn is_retryable_dns_error(error: &DnsError) -> bool {
     )
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryPlan {
-    pub primary: QueryType,
-    pub follow_ups: Vec<QueryType>,
-    pub gate_followups_on_primary_hit: bool,
+    primary: QueryType,
+    follow_ups: Vec<QueryType>,
 }
 
 #[derive(Clone)]
@@ -116,7 +115,6 @@ impl QueryPlan {
             return Self {
                 primary: QueryType::A,
                 follow_ups: Vec::new(),
-                gate_followups_on_primary_hit: false,
             };
         }
 
@@ -125,11 +123,9 @@ impl QueryPlan {
                 let mut iter = unique.iter().copied();
                 let primary = iter.next().unwrap_or(QueryType::A);
                 let follow_ups: Vec<QueryType> = iter.collect();
-                let has_follow_ups = !follow_ups.is_empty();
                 Self {
                     primary,
                     follow_ups,
-                    gate_followups_on_primary_hit: has_follow_ups,
                 }
             },
             |pos| {
@@ -139,14 +135,27 @@ impl QueryPlan {
                         follow_ups.push(query_type);
                     }
                 }
-                let has_follow_ups = !follow_ups.is_empty();
                 Self {
                     primary: QueryType::A,
                     follow_ups,
-                    gate_followups_on_primary_hit: has_follow_ups,
                 }
             },
         )
+    }
+
+    #[must_use]
+    pub const fn primary(&self) -> QueryType {
+        self.primary
+    }
+
+    #[must_use]
+    pub fn follow_ups(&self) -> &[QueryType] {
+        &self.follow_ups
+    }
+
+    #[must_use]
+    pub const fn has_follow_ups(&self) -> bool {
+        !self.follow_ups.is_empty()
     }
 }
 
@@ -197,7 +206,7 @@ impl LookupContext {
         Self {
             pool: self.pool.clone(),
             resolver_pool: Arc::clone(&self.resolver_pool),
-            transport: self.transport.clone(),
+            transport: self.transport,
             delay,
             query_plan: self.query_plan.clone(),
             recursion: self.recursion,
@@ -233,22 +242,22 @@ impl LookupContext {
         let mut first_failure: Option<QueryFailure> = None;
         let mut success_resolver: Option<SocketAddr> = None;
 
-        match self.execute_query(fqdn, self.query_plan.primary).await {
+        match self.execute_query(fqdn, self.query_plan.primary()).await {
             Ok((resolver, packet)) => {
                 aggregated = packet.answers;
                 success_resolver = Some(resolver);
             }
             Err(failure) => {
                 let terminal = matches!(failure.error, DnsError::NonExistentDomain);
-                if self.query_plan.gate_followups_on_primary_hit && terminal {
+                if self.query_plan.has_follow_ups() && terminal {
                     return Err(failure);
                 }
                 first_failure = Some(failure);
             }
         }
 
-        for query_type in &self.query_plan.follow_ups {
-            match self.execute_query(fqdn, *query_type).await {
+        for &query_type in self.query_plan.follow_ups() {
+            match self.execute_query(fqdn, query_type).await {
                 Ok((resolver, packet)) => {
                     if success_resolver.is_none() {
                         success_resolver = Some(resolver);
@@ -877,17 +886,17 @@ mod tests {
     #[test]
     fn test_query_plan_deduplicates_and_gates_without_a() {
         let dedup_plan = QueryPlan::new(&[QueryType::A, QueryType::A, QueryType::AAAA]);
-        assert_eq!(dedup_plan.primary, QueryType::A);
-        assert_eq!(dedup_plan.follow_ups, vec![QueryType::AAAA]);
-        assert!(dedup_plan.gate_followups_on_primary_hit);
+        assert_eq!(dedup_plan.primary(), QueryType::A);
+        assert_eq!(dedup_plan.follow_ups(), &[QueryType::AAAA]);
+        assert!(dedup_plan.has_follow_ups());
 
         let no_a_plan = QueryPlan::new(&[QueryType::AAAA, QueryType::TXT, QueryType::AAAA]);
-        assert_eq!(no_a_plan.primary, QueryType::AAAA);
-        assert_eq!(no_a_plan.follow_ups, vec![QueryType::TXT]);
-        assert!(no_a_plan.gate_followups_on_primary_hit);
+        assert_eq!(no_a_plan.primary(), QueryType::AAAA);
+        assert_eq!(no_a_plan.follow_ups(), &[QueryType::TXT]);
+        assert!(no_a_plan.has_follow_ups());
 
         let single_plan = QueryPlan::new(&[QueryType::A, QueryType::A]);
-        assert!(!single_plan.gate_followups_on_primary_hit);
+        assert!(!single_plan.has_follow_ups());
     }
 
     #[tokio::test]

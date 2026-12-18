@@ -78,14 +78,14 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
     let resolver_pool = Arc::new(ResolverPool::for_transport(
         dns_resolver_list.to_vec(),
         cmd_args.use_random,
-        &cmd_args.transport_protocol,
+        cmd_args.transport_protocol,
     ));
     let query_plan = QueryPlan::new(&[QueryType::PTR]);
     let lookup_ctx = Arc::new(
         LookupContext::new(
             async_resolver.clone(),
             resolver_pool,
-            cmd_args.transport_protocol.clone(),
+            cmd_args.transport_protocol,
             cmd_args.delay.clone(),
             query_plan,
             !cmd_args.no_recursion,
@@ -385,16 +385,8 @@ pub enum ParseIpError {
 
 enum IpTargets {
     Single(Option<IpAddr>),
-    RangeV4 {
-        current: u32,
-        end: u32,
-        exhausted: bool,
-    },
-    RangeV6 {
-        current: u128,
-        end: u128,
-        exhausted: bool,
-    },
+    RangeV4(std::ops::RangeInclusive<u32>),
+    RangeV6(std::ops::RangeInclusive<u128>),
     List(std::vec::IntoIter<IpAddr>),
 }
 
@@ -402,26 +394,20 @@ impl IpTargets {
     fn remaining(&self) -> usize {
         match self {
             Self::Single(item) => usize::from(item.is_some()),
-            Self::RangeV4 {
-                current,
-                end,
-                exhausted,
-            } => {
-                if *exhausted {
+            Self::RangeV4(range) => {
+                if range.is_empty() {
                     0
                 } else {
-                    usize::try_from(u64::from(*end - *current) + 1).unwrap_or(usize::MAX)
+                    usize::try_from(u64::from(*range.end() - *range.start()) + 1)
+                        .unwrap_or(usize::MAX)
                 }
             }
-            Self::RangeV6 {
-                current,
-                end,
-                exhausted,
-            } => {
-                if *exhausted {
+            Self::RangeV6(range) => {
+                if range.is_empty() {
                     0
                 } else {
-                    usize::try_from((*end - *current).saturating_add(1)).unwrap_or(usize::MAX)
+                    usize::try_from((*range.end() - *range.start()).saturating_add(1))
+                        .unwrap_or(usize::MAX)
                 }
             }
             Self::List(iter) => iter.len(),
@@ -439,38 +425,10 @@ impl Iterator for IpTargets {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Single(item) => item.take(),
-            Self::RangeV4 {
-                current,
-                end,
-                exhausted,
-            } => {
-                if *exhausted {
-                    return None;
-                }
-                let addr = IpAddr::V4(Ipv4Addr::from(*current));
-                if *current == *end {
-                    *exhausted = true;
-                } else {
-                    *current += 1;
-                }
-                Some(addr)
-            }
-            Self::RangeV6 {
-                current,
-                end,
-                exhausted,
-            } => {
-                if *exhausted {
-                    return None;
-                }
-                let addr = IpAddr::V6(Ipv6Addr::from(current.to_be_bytes()));
-                if *current == *end {
-                    *exhausted = true;
-                } else {
-                    *current += 1;
-                }
-                Some(addr)
-            }
+            Self::RangeV4(range) => range.next().map(|n| IpAddr::V4(Ipv4Addr::from(n))),
+            Self::RangeV6(range) => range
+                .next()
+                .map(|n| IpAddr::V6(Ipv6Addr::from(n.to_be_bytes()))),
             Self::List(iter) => iter.next(),
         }
     }
@@ -518,14 +476,10 @@ fn expand_cidr_targets(ip_str: &str, cidr_str: &str) -> Result<IpTargets, ParseI
             if range > 24 {
                 return Err(ParseIpError::CidrPrefixTooSmall);
             }
-            let mask = if cidr == 0 { 0 } else { u32::MAX << range };
+            let mask = u32::MAX << range;
             let start = u32::from(ipv4) & mask;
             let host_max = (1u32 << range) - 1;
-            Ok(IpTargets::RangeV4 {
-                current: start,
-                end: start | host_max,
-                exhausted: false,
-            })
+            Ok(IpTargets::RangeV4(start..=(start | host_max)))
         }
         IpAddr::V6(ipv6) => {
             if cidr > 128 {
@@ -535,14 +489,10 @@ fn expand_cidr_targets(ip_str: &str, cidr_str: &str) -> Result<IpTargets, ParseI
             if range > 16 {
                 return Err(ParseIpError::CidrPrefixTooSmall);
             }
-            let mask = if cidr == 0 { 0 } else { u128::MAX << range };
+            let mask = u128::MAX << range;
             let start = u128::from_be_bytes(ipv6.octets()) & mask;
             let host_max = (1u128 << range) - 1;
-            Ok(IpTargets::RangeV6 {
-                current: start,
-                end: start | host_max,
-                exhausted: false,
-            })
+            Ok(IpTargets::RangeV6(start..=(start | host_max)))
         }
     }
 }
@@ -562,11 +512,7 @@ fn expand_ip_range_targets(start: &str, end: &str) -> Result<IpTargets, ParseIpE
             if diff >= MAX_IPV4_RANGE_LEN {
                 return Err(ParseIpError::RangeTooLarge);
             }
-            Ok(IpTargets::RangeV4 {
-                current: start_num,
-                end: end_num,
-                exhausted: false,
-            })
+            Ok(IpTargets::RangeV4(start_num..=end_num))
         }
         (IpAddr::V6(start_v6), IpAddr::V6(end_v6)) => {
             let start_num = u128::from_be_bytes(start_v6.octets());
@@ -578,11 +524,7 @@ fn expand_ip_range_targets(start: &str, end: &str) -> Result<IpTargets, ParseIpE
             if diff >= MAX_IPV6_RANGE_LEN {
                 return Err(ParseIpError::RangeTooLarge);
             }
-            Ok(IpTargets::RangeV6 {
-                current: start_num,
-                end: end_num,
-                exhausted: false,
-            })
+            Ok(IpTargets::RangeV6(start_num..=end_num))
         }
         _ => Err(ParseIpError::InvalidRange),
     }
@@ -839,7 +781,7 @@ mod tests {
 
         assert_eq!(state.found_count, 0);
         assert_eq!(state.processed_count, 1);
-        assert!(state.results_output.unwrap().results.is_empty());
+        assert_eq!(state.results_output.unwrap().results, Vec::new());
     }
 
     #[test]

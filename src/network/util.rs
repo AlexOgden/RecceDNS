@@ -28,9 +28,9 @@ pub fn ipv4_to_ptr(ip: Ipv4Addr) -> String {
 }
 
 #[must_use]
-pub fn ipv6_to_ptr(ip: &Ipv6Addr) -> String {
+pub fn ipv6_to_ptr(ip: Ipv6Addr) -> String {
     let mut out = String::with_capacity(72);
-    write_ipv6_ptr(*ip, &mut out);
+    write_ipv6_ptr(ip, &mut out);
     out
 }
 
@@ -66,7 +66,7 @@ mod tests {
     fn test_ipv6_to_ptr_loopback() {
         let ip = Ipv6Addr::LOCALHOST;
         assert_eq!(
-            ipv6_to_ptr(&ip),
+            ipv6_to_ptr(ip),
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa"
         );
     }
@@ -75,7 +75,7 @@ mod tests {
     fn test_ipv6_to_ptr_unspecified() {
         let ip = Ipv6Addr::UNSPECIFIED;
         assert_eq!(
-            ipv6_to_ptr(&ip),
+            ipv6_to_ptr(ip),
             "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa"
         );
     }
@@ -84,7 +84,7 @@ mod tests {
     fn test_ipv6_to_ptr_documentation() {
         let ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
         assert_eq!(
-            ipv6_to_ptr(&ip),
+            ipv6_to_ptr(ip),
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
         );
     }

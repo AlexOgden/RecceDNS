@@ -2,12 +2,14 @@
 #![allow(clippy::struct_excessive_bools)]
 #![allow(clippy::too_many_lines)]
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 
 use clap::ValueEnum;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use serde::Serialize;
-use strum_macros::Display;
 use thiserror::Error;
 
 use crate::io::packet_buffer::{PacketBuffer, PacketBufferError};
@@ -49,7 +51,6 @@ pub enum ProtocolError {
     Clone,
     Copy,
     ValueEnum,
-    Display,
     Hash,
     PartialOrd,
     Ord,
@@ -70,6 +71,25 @@ pub enum QueryType {
     DNSKEY = 48,
     PTR = 12,
     ANY = 255,
+}
+
+impl fmt::Display for QueryType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::A => "A",
+            Self::NS => "NS",
+            Self::CNAME => "CNAME",
+            Self::SOA => "SOA",
+            Self::MX => "MX",
+            Self::TXT => "TXT",
+            Self::AAAA => "AAAA",
+            Self::SRV => "SRV",
+            Self::DNSKEY => "DNSKEY",
+            Self::PTR => "PTR",
+            Self::ANY => "ANY",
+        };
+        f.write_str(name)
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive, Serialize, Hash)]
