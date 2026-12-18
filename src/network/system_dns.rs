@@ -1,4 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(any(windows, test))]
+use std::net::IpAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use crate::{dns::DEFAULT_DNS_PORT, network::check::dedup_resolvers};
 
@@ -130,8 +132,7 @@ pub fn discover_system_resolvers() -> Vec<SocketAddr> {
     #[cfg(unix)]
     {
         std::fs::read_to_string("/etc/resolv.conf")
-            .map(|contents| parse_resolv_conf(&contents))
-            .unwrap_or_default()
+            .map_or_default(|contents| parse_resolv_conf(&contents))
     }
 
     #[cfg(windows)]
