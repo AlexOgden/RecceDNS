@@ -101,8 +101,8 @@ pub async fn enumerate_records(cmd_args: &CommandArgs, dns_resolvers: &[SocketAd
     {
         log_info!(
             format!(
-                "Average query time: {} ms",
-                average_query_time.to_string().bold().bright_yellow()
+                "Average query time: {}",
+                format!("{average_query_time:.2?}").bold().bright_yellow()
             ),
             true
         );

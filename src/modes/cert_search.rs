@@ -178,14 +178,19 @@ async fn get_results_entries(target_domain: &str) -> Result<Vec<CrtEntry>, Searc
         .map_err(SearchError::JsonParse)
 }
 
-fn extract_subdomain_prefix(raw_name: &str, target_clean: &str, suffix: &str) -> Option<String> {
-    let normalized = raw_name.trim().trim_end_matches('.').to_ascii_lowercase();
-    let stripped = normalized.strip_prefix("*.").unwrap_or(&normalized);
-    if stripped == target_clean {
+fn extract_subdomain_prefix<'a>(raw_name: &'a str, suffix: &str) -> Option<&'a str> {
+    let trimmed = raw_name.trim().trim_end_matches('.');
+    let stripped = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    if stripped.len() <= suffix.len() {
         return None;
     }
 
-    let prefix = stripped.strip_suffix(suffix)?;
+    let split_idx = stripped.len() - suffix.len();
+    let (prefix, tail) = stripped.split_at(split_idx);
+    if !tail.eq_ignore_ascii_case(suffix) {
+        return None;
+    }
+
     if prefix.is_empty()
         || prefix.len().saturating_add(suffix.len()) > MAX_FQDN_LEN
         || !prefix.split('.').all(is_valid_domain_label)
@@ -193,7 +198,7 @@ fn extract_subdomain_prefix(raw_name: &str, target_clean: &str, suffix: &str) ->
         return None;
     }
 
-    Some(prefix.to_string())
+    Some(prefix)
 }
 
 fn get_subdomains(entries: &[CrtEntry], target_domain: &str) -> HashSet<String> {
@@ -203,14 +208,20 @@ fn get_subdomains(entries: &[CrtEntry], target_domain: &str) -> HashSet<String> 
         .to_ascii_lowercase();
     let suffix = format!(".{target_clean}");
     let mut names = HashSet::new();
+    let mut scratch = String::with_capacity(64);
 
     for entry in entries {
         let common_name = entry.common_name.as_deref();
         let name_value_lines = entry.name_value.as_deref().into_iter().flat_map(str::lines);
 
         for candidate in common_name.into_iter().chain(name_value_lines) {
-            if let Some(prefix) = extract_subdomain_prefix(candidate, &target_clean, &suffix) {
-                names.insert(prefix);
+            if let Some(prefix) = extract_subdomain_prefix(candidate, &suffix) {
+                scratch.clear();
+                scratch.push_str(prefix);
+                scratch.make_ascii_lowercase();
+                if !names.contains(scratch.as_str()) {
+                    names.insert(scratch.clone());
+                }
             }
         }
     }

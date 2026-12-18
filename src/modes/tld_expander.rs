@@ -108,6 +108,7 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
     let found_count = collect_tld_results(
         rx,
         cmd_args,
+        &target_base_domain,
         total_tlds,
         progress_bar.as_ref(),
         &interrupted,
@@ -218,7 +219,7 @@ fn spawn_tld_workers(
                     if worker_interrupted.is_interrupted() {
                         return;
                     }
-                    let outcome = resolve_tld(ctx.as_ref(), &tld, &mut fqdn_buf).await;
+                    let outcome = resolve_tld(ctx.as_ref(), tld, &mut fqdn_buf).await;
                     if task_tx.send(outcome).await.is_err() {
                         return;
                     }
@@ -231,9 +232,18 @@ fn spawn_tld_workers(
     (rx, tasks)
 }
 
+fn format_tld_fqdn(base_domain: &str, tld: String) -> String {
+    if base_domain.is_empty() {
+        tld
+    } else {
+        format!("{base_domain}.{tld}")
+    }
+}
+
 async fn collect_tld_results(
     mut rx: mpsc::Receiver<TldResult>,
     cmd_args: &CommandArgs,
+    base_domain: &str,
     total_tlds: u64,
     progress_bar: Option<&ProgressBar>,
     interrupted: &InterruptHandle,
@@ -263,22 +273,27 @@ async fn collect_tld_results(
         };
 
         match received {
-            Ok((fqdn, resolver, results)) => {
+            Ok((tld, resolver, results)) => {
                 found_count += 1;
+                let fqdn = format_tld_fqdn(base_domain, tld);
                 print_query_result(cmd_args, &fqdn, None, resolver, Some(&results));
 
                 if let Some(output) = results_output.as_mut() {
                     output.add_result(fqdn, results);
                 }
             }
-            Err((fqdn, resolver, error)) => {
-                if !matches!(
+            Err((tld, resolver, error)) => {
+                let is_miss = matches!(
                     error,
                     DnsError::NoRecordsFound | DnsError::NonExistentDomain
-                ) {
+                );
+                if !is_miss {
                     error_count += 1;
                 }
-                print_query_error(cmd_args, &fqdn, None, resolver, &error, false);
+                if !cmd_args.quiet && !cmd_args.no_print_errors && (cmd_args.verbose || !is_miss) {
+                    let fqdn = format_tld_fqdn(base_domain, tld);
+                    print_query_error(cmd_args, &fqdn, None, resolver, &error, false);
+                }
             }
         }
 
@@ -317,17 +332,17 @@ async fn collect_tld_results(
     found_count
 }
 
-async fn resolve_tld(ctx: &TldContext, tld: &str, fqdn_buf: &mut String) -> TldResult {
+async fn resolve_tld(ctx: &TldContext, tld: String, fqdn_buf: &mut String) -> TldResult {
     fqdn_buf.clear();
     if ctx.base_domain.is_empty() {
-        fqdn_buf.push_str(tld);
+        fqdn_buf.push_str(&tld);
     } else {
         let _ = write!(fqdn_buf, "{}.{tld}", ctx.base_domain);
     }
 
     match ctx.lookup.execute_plan(fqdn_buf, None).await {
-        Ok((resolver, records)) => Ok((fqdn_buf.clone(), resolver, records)),
-        Err(failure) => Err((fqdn_buf.clone(), failure.resolver, failure.error)),
+        Ok((resolver, records)) => Ok((tld, resolver, records)),
+        Err(failure) => Err((tld, failure.resolver, failure.error)),
     }
 }
 

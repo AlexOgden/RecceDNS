@@ -2,9 +2,10 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{self, BufRead},
+    path::Path,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 const MAX_MUTATIONS_PER_BASE: usize = 4096;
 
@@ -14,14 +15,14 @@ pub struct MutationEngine {
     words: Vec<String>,
 }
 
-fn load_lines(path: &str) -> Result<Vec<String>> {
-    let file = File::open(path)?;
+fn load_lines(path: &Path) -> Result<Vec<String>> {
+    let file = File::open(path).with_context(|| format!("Failed to open '{}'", path.display()))?;
     let mut lines = Vec::new();
     for line in io::BufReader::new(file).lines() {
-        let line = line?;
+        let line = line.with_context(|| format!("Failed to read '{}'", path.display()))?;
         let trimmed = line.trim();
         if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            lines.push(trimmed.to_string());
+            lines.push(trimmed.to_ascii_lowercase());
         }
     }
     Ok(lines)
@@ -36,7 +37,7 @@ fn is_valid_mutated_subdomain(candidate: &str) -> bool {
 }
 
 impl MutationEngine {
-    pub fn new(rules_path: Option<&String>, words_path: Option<&String>) -> Result<Self> {
+    pub fn new(rules_path: Option<&Path>, words_path: Option<&Path>) -> Result<Self> {
         let rules = if let Some(path) = rules_path {
             load_lines(path)?
         } else {
@@ -65,7 +66,53 @@ impl MutationEngine {
         Ok(Self { rules, words })
     }
 
+    /// Streams unique, valid mutations of `base` into `out` up to `max_total` total items
+    /// (and at most `MAX_MUTATIONS_PER_BASE` for this `base`), tracking deduplication in `seen`.
+    pub fn mutate_into<F>(
+        &self,
+        base: &str,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+        max_total: usize,
+        mut allow: F,
+    ) where
+        F: FnMut(&str) -> bool,
+    {
+        let mut generated_for_base = 0usize;
+
+        for rule in &self.rules {
+            if out.len() >= max_total || generated_for_base >= MAX_MUTATIONS_PER_BASE {
+                break;
+            }
+            let sub_applied = rule.replace("[sub]", base);
+            if rule.contains("[word]") {
+                for word in &self.words {
+                    if out.len() >= max_total || generated_for_base >= MAX_MUTATIONS_PER_BASE {
+                        break;
+                    }
+                    let mutated = sub_applied.replace("[word]", word);
+                    if is_valid_mutated_subdomain(&mutated)
+                        && allow(&mutated)
+                        && !seen.contains(&mutated)
+                    {
+                        seen.insert(mutated.clone());
+                        out.push(mutated);
+                        generated_for_base += 1;
+                    }
+                }
+            } else if is_valid_mutated_subdomain(&sub_applied)
+                && allow(&sub_applied)
+                && !seen.contains(&sub_applied)
+            {
+                seen.insert(sub_applied.clone());
+                out.push(sub_applied);
+                generated_for_base += 1;
+            }
+        }
+    }
+
     /// Mutates a base subdomain, returning unique valid permutations.
+    #[cfg(test)]
     #[must_use]
     pub fn mutate(&self, base: &str) -> Vec<String> {
         let capacity = self
@@ -82,27 +129,13 @@ impl MutationEngine {
             .min(MAX_MUTATIONS_PER_BASE);
         let mut results = Vec::with_capacity(capacity);
         let mut seen = HashSet::with_capacity(capacity);
-
-        for rule in &self.rules {
-            if results.len() >= MAX_MUTATIONS_PER_BASE {
-                break;
-            }
-            let sub_applied = rule.replace("[sub]", base);
-            if rule.contains("[word]") {
-                for word in &self.words {
-                    if results.len() >= MAX_MUTATIONS_PER_BASE {
-                        break;
-                    }
-                    let mutated = sub_applied.replace("[word]", word);
-                    if is_valid_mutated_subdomain(&mutated) && seen.insert(mutated.clone()) {
-                        results.push(mutated);
-                    }
-                }
-            } else if is_valid_mutated_subdomain(&sub_applied) && seen.insert(sub_applied.clone()) {
-                results.push(sub_applied);
-            }
-        }
-
+        self.mutate_into(
+            base,
+            &mut seen,
+            &mut results,
+            MAX_MUTATIONS_PER_BASE,
+            |_| true,
+        );
         results
     }
 }
@@ -164,7 +197,24 @@ mod tests {
         let _cleanup = TempFileCleanup(path.clone());
         std::fs::write(&path, "# header\n\n  [sub]-edge  \n# trailing\ndev\n").unwrap();
 
-        let loaded = load_lines(path.to_str().unwrap()).unwrap();
+        let loaded = load_lines(&path).unwrap();
         assert_eq!(loaded, vec!["[sub]-edge", "dev"]);
+    }
+
+    #[test]
+    fn test_load_lines_lowercases_and_mutate_into_respects_max_total() {
+        let path = std::env::temp_dir().join(format!(
+            "reccedns_mutator_case_{}.txt",
+            rand::random::<u32>()
+        ));
+        let _cleanup = TempFileCleanup(path.clone());
+        std::fs::write(&path, "[SUB]-[WORD]\nDEV\nSTAGE\n").unwrap();
+
+        let engine = MutationEngine::new(Some(&path), Some(&path)).unwrap();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        engine.mutate_into("api", &mut seen, &mut out, 2, |_| true);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|s| s.starts_with("api-")));
     }
 }

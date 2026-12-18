@@ -84,7 +84,7 @@ pub async fn enumerate_subdomains(
         log_startup_banners(&query_types, num_threads);
     }
 
-    let mut total_subdomains = count_wordlist_lines(wordlist_path.clone()).await;
+    let mut total_subdomains = count_wordlist_lines(cmd_args.quiet, wordlist_path).await;
     let progress_bar = (!cmd_args.quiet).then(|| cli::setup_progress_bar(total_subdomains));
 
     let start_time = Instant::now();
@@ -222,7 +222,10 @@ async fn build_mutator(
         let rules = cmd_args.mutate_rules.clone();
         let words = cmd_args.mutate_words.clone();
         let engine = tokio::task::spawn_blocking(move || {
-            crate::modes::mutator::MutationEngine::new(rules.as_ref(), words.as_ref())
+            crate::modes::mutator::MutationEngine::new(
+                rules.as_deref().map(std::path::Path::new),
+                words.as_deref().map(std::path::Path::new),
+            )
         })
         .await
         .map_err(|e| anyhow!("Failed to load mutation engine task: {e}"))??;
@@ -264,8 +267,12 @@ fn build_subdomain_context(
     })
 }
 
-async fn count_wordlist_lines(path: String) -> u64 {
-    tokio::task::spawn_blocking(move || wordlist::count_lines(&path).unwrap_or(0))
+async fn count_wordlist_lines(quiet: bool, path: &str) -> u64 {
+    if quiet {
+        return 0;
+    }
+    let path_owned = path.to_owned();
+    tokio::task::spawn_blocking(move || wordlist::count_lines(&path_owned).unwrap_or(0))
         .await
         .unwrap_or(0)
 }
@@ -392,17 +399,16 @@ fn collect_mutation_candidates(
 ) -> Vec<String> {
     let mut mutations = Vec::new();
     for sub in discovered {
-        for mutated in mutator.mutate(sub) {
-            if mutations.len() >= MAX_MUTATIONS_PER_ROUND {
-                return mutations;
-            }
-            if is_valid_subdomain_candidate(&mutated, target_len)
-                && !seen.contains(&mutated)
-                && seen.insert(mutated.clone())
-            {
-                mutations.push(mutated);
-            }
+        if mutations.len() >= MAX_MUTATIONS_PER_ROUND {
+            break;
         }
+        mutator.mutate_into(
+            sub,
+            seen,
+            &mut mutations,
+            MAX_MUTATIONS_PER_ROUND,
+            |candidate| is_valid_subdomain_candidate(candidate, target_len),
+        );
     }
     mutations
 }
@@ -1229,10 +1235,9 @@ mod tests {
         let _clean_words = FileCleanup(words_path.clone());
         let _clean_rules = FileCleanup(rules_path.clone());
 
-        let rules_str = rules_path.to_string_lossy().into_owned();
-        let words_str = words_path.to_string_lossy().into_owned();
         let mutator = Arc::new(
-            crate::modes::mutator::MutationEngine::new(Some(&rules_str), Some(&words_str)).unwrap(),
+            crate::modes::mutator::MutationEngine::new(Some(&rules_path), Some(&words_path))
+                .unwrap(),
         );
         let cmd_args = make_subdomain_args(&words_path, mock_addr, &["--no-retry"]);
         let pool = AsyncResolver::new(Some(1)).await.unwrap();

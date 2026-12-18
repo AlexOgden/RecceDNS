@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::iter::FusedIterator;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -22,10 +23,12 @@ pub enum Error {
     },
 }
 
+#[derive(Debug)]
 pub struct WordlistStream {
-    lines: io::Lines<BufReader<File>>,
+    reader: BufReader<File>,
     file_path: PathBuf,
-    failed: bool,
+    buf: String,
+    done: bool,
 }
 
 fn is_valid_wordlist_entry(entry: &str) -> bool {
@@ -40,21 +43,26 @@ impl Iterator for WordlistStream {
     type Item = Result<String, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed {
+        if self.done {
             return None;
         }
 
         loop {
-            let line_result = self.lines.next()?;
-            match line_result {
-                Ok(line) => {
-                    let sanitized = line.trim_start_matches('\u{FEFF}').trim();
+            self.buf.clear();
+            match self.reader.read_line(&mut self.buf) {
+                Ok(0) => {
+                    self.done = true;
+                    return None;
+                }
+                Ok(_) => {
+                    let sanitized = self.buf.trim_start_matches('\u{FEFF}').trim();
                     if is_valid_wordlist_entry(sanitized) {
                         return Some(Ok(sanitized.to_string()));
                     }
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    self.failed = true;
+                    self.done = true;
                     return Some(Err(Error::Read {
                         path: self.file_path.clone(),
                         source: e,
@@ -64,6 +72,8 @@ impl Iterator for WordlistStream {
         }
     }
 }
+
+impl FusedIterator for WordlistStream {}
 
 fn open_regular_file(file_path_ref: &Path) -> Result<File, Error> {
     let pre_meta = std::fs::metadata(file_path_ref).map_err(|e| match e.kind() {
@@ -101,9 +111,10 @@ pub fn stream_subdomain_list<P: AsRef<Path>>(file_path: P) -> Result<WordlistStr
 
     let reader = BufReader::with_capacity(64 * 1024, file);
     Ok(WordlistStream {
-        lines: reader.lines(),
+        reader,
         file_path: file_path_ref.to_path_buf(),
-        failed: false,
+        buf: String::with_capacity(128),
+        done: false,
     })
 }
 
@@ -137,16 +148,20 @@ pub fn count_lines<P: AsRef<Path>>(file_path: P) -> Result<u64, Error> {
     let mut buf = [0u8; 8 * 1024];
     let mut count = 0u64;
     let mut last_byte = b'\n';
-    let mut total_bytes = 0usize;
+    let mut has_bytes = false;
     loop {
-        let n = file.read(&mut buf).map_err(|e| Error::Read {
-            path: file_path_ref.to_path_buf(),
-            source: e,
-        })?;
-        if n == 0 {
-            break;
-        }
-        total_bytes += n;
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(Error::Read {
+                    path: file_path_ref.to_path_buf(),
+                    source: e,
+                });
+            }
+        };
+        has_bytes = true;
         for &b in &buf[..n] {
             if b == b'\n' {
                 count += 1;
@@ -154,7 +169,7 @@ pub fn count_lines<P: AsRef<Path>>(file_path: P) -> Result<u64, Error> {
         }
         last_byte = buf[n - 1];
     }
-    if total_bytes > 0 && last_byte != b'\n' {
+    if has_bytes && last_byte != b'\n' {
         count += 1;
     }
     Ok(count)

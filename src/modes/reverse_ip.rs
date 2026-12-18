@@ -18,7 +18,7 @@ use crate::{
     dns::{
         async_resolver::AsyncResolver,
         error::DnsError,
-        protocol::{DnsPacket, QueryType, RData},
+        protocol::{QueryType, RData, ResourceRecord},
         resolver_selector::ResolverPool,
     },
     io::{
@@ -29,7 +29,7 @@ use crate::{
     },
     log_error, log_info, log_success, log_warn,
     modes::shared_state::{LookupContext, QueryFailure, QueryPlan, recv_batch},
-    network::util::{ipv4_to_ptr, ipv6_to_ptr},
+    network::util::{write_ipv4_ptr, write_ipv6_ptr},
 };
 
 const MAX_IPV4_RANGE_LEN: u64 = 1 << 24;
@@ -37,7 +37,7 @@ const MAX_IPV6_RANGE_LEN: u128 = 1 << 16;
 
 type PtrQueryOutcome = (
     IpAddr,
-    Result<(SocketAddr, DnsPacket), QueryFailure>,
+    Result<(SocketAddr, Vec<ResourceRecord>), QueryFailure>,
     Duration,
 );
 
@@ -45,7 +45,7 @@ struct PtrCollectionState {
     found_count: usize,
     error_count: usize,
     processed_count: u64,
-    total_query_ms: u64,
+    total_query_duration: Duration,
     results_output: Option<RecceOutput>,
 }
 
@@ -111,10 +111,14 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
             true
         );
         if !cmd_args.no_query_stats && state.processed_count > 0 {
-            let avg = state.total_query_ms / state.processed_count;
+            let count_u32 = u32::try_from(state.processed_count).unwrap_or(u32::MAX);
+            let avg = state
+                .total_query_duration
+                .checked_div(count_u32)
+                .unwrap_or(Duration::ZERO);
             log_info!(format!(
-                "Average query time: {} ms",
-                avg.to_string().bold().bright_yellow()
+                "Average query time: {}",
+                format!("{avg:.2?}").bold().bright_yellow()
             ));
         }
     }
@@ -167,18 +171,22 @@ fn spawn_ptr_workers(
 
         tasks.spawn(async move {
             let mut batch = Vec::with_capacity(WORKER_BATCH_SIZE);
+            let mut ptr_buf = String::with_capacity(72);
             while recv_batch(&work, &mut batch, WORKER_BATCH_SIZE).await {
                 batch.reverse();
                 while let Some(ip) = batch.pop() {
                     if worker_interrupted.is_interrupted() {
                         return;
                     }
-                    let ptr_name = match ip {
-                        IpAddr::V4(v4) => ipv4_to_ptr(v4),
-                        IpAddr::V6(v6) => ipv6_to_ptr(&v6),
-                    };
+                    match ip {
+                        IpAddr::V4(v4) => write_ipv4_ptr(v4, &mut ptr_buf),
+                        IpAddr::V6(v6) => write_ipv6_ptr(v6, &mut ptr_buf),
+                    }
                     let start = Instant::now();
-                    let result = ctx.execute_query(&ptr_name, QueryType::PTR).await;
+                    let result = ctx
+                        .execute_query(&ptr_buf, QueryType::PTR)
+                        .await
+                        .map(|(resolver, packet)| (resolver, filter_ptr_answers(packet.answers)));
                     let elapsed = start.elapsed();
                     if task_tx.send((ip, result, elapsed)).await.is_err() {
                         return;
@@ -192,6 +200,13 @@ fn spawn_ptr_workers(
     (rx, tasks)
 }
 
+fn filter_ptr_answers(answers: Vec<ResourceRecord>) -> Vec<ResourceRecord> {
+    answers
+        .into_iter()
+        .filter(|answer| matches!(&answer.data, RData::PTR(_)))
+        .collect()
+}
+
 async fn collect_ptr_results(
     mut rx: mpsc::Receiver<PtrQueryOutcome>,
     cmd_args: &CommandArgs,
@@ -203,7 +218,7 @@ async fn collect_ptr_results(
         found_count: 0,
         error_count: 0,
         processed_count: 0,
-        total_query_ms: 0,
+        total_query_duration: Duration::ZERO,
         results_output: cmd_args
             .json
             .as_ref()
@@ -266,23 +281,16 @@ async fn collect_ptr_results(
 
 fn handle_ptr_outcome(
     ip: IpAddr,
-    result: Result<(SocketAddr, DnsPacket), QueryFailure>,
+    result: Result<(SocketAddr, Vec<ResourceRecord>), QueryFailure>,
     elapsed: Duration,
     cmd_args: &CommandArgs,
     state: &mut PtrCollectionState,
 ) {
     state.processed_count += 1;
-    state.total_query_ms = state
-        .total_query_ms
-        .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(0));
+    state.total_query_duration = state.total_query_duration.saturating_add(elapsed);
 
     match result {
-        Ok((resolver, response)) => {
-            let ptr_answers: Vec<crate::dns::protocol::ResourceRecord> = response
-                .answers
-                .into_iter()
-                .filter(|answer| matches!(&answer.data, RData::PTR(_)))
-                .collect();
+        Ok((resolver, ptr_answers)) => {
             if ptr_answers.is_empty() {
                 if !cmd_args.quiet && cmd_args.verbose && !cmd_args.no_print_errors {
                     let msg = if cmd_args.show_resolver {
@@ -304,14 +312,16 @@ fn handle_ptr_outcome(
                     let _ = write!(msg, " [resolver: {}]", resolver.to_string().magenta());
                 }
                 if !cmd_args.no_print_records {
-                    let ptr_records: Vec<String> = ptr_answers
-                        .iter()
-                        .filter_map(|answer| match &answer.data {
-                            RData::PTR(ptr) => Some(logger::sanitize_terminal(ptr).into_owned()),
-                            _ => None,
-                        })
-                        .collect();
-                    let _ = write!(msg, " [{}]", ptr_records.join(", ").cyan());
+                    let mut ptr_list = String::new();
+                    for answer in &ptr_answers {
+                        if let RData::PTR(ptr) = &answer.data {
+                            if !ptr_list.is_empty() {
+                                ptr_list.push_str(", ");
+                            }
+                            ptr_list.push_str(&logger::sanitize_terminal(ptr));
+                        }
+                    }
+                    let _ = write!(msg, " [{}]", ptr_list.cyan());
                 }
                 log_success!(msg);
             }
@@ -596,6 +606,7 @@ fn expand_ip_range(start: &str, end: &str) -> Result<Vec<IpAddr>, ParseIpError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::protocol::DnsPacket;
 
     #[test]
     fn test_parse_ip_single_ipv4() {
@@ -802,7 +813,7 @@ mod tests {
             "out.json",
         ]);
         let resolver: SocketAddr = "1.1.1.1:53".parse().unwrap();
-        let mut packet = DnsPacket::new();
+        let mut packet = crate::dns::protocol::DnsPacket::new();
         packet.answers.push(crate::dns::protocol::ResourceRecord {
             name: "1.2.0.192.in-addr.arpa".to_string(),
             class: 1,
@@ -814,13 +825,13 @@ mod tests {
             found_count: 0,
             error_count: 0,
             processed_count: 0,
-            total_query_ms: 0,
+            total_query_duration: Duration::ZERO,
             results_output: Some(RecceOutput::new("192.0.2.1".to_string())),
         };
 
         handle_ptr_outcome(
             "192.0.2.1".parse().unwrap(),
-            Ok((resolver, packet)),
+            Ok((resolver, filter_ptr_answers(packet.answers))),
             Duration::from_millis(5),
             &cmd_args,
             &mut state,

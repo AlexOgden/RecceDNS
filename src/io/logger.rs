@@ -35,7 +35,7 @@ pub fn sanitize_terminal(input: &str) -> Cow<'_, str> {
     Cow::Owned(sanitized)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Info,
     Question,
@@ -45,7 +45,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn symbol(&self) -> ColoredString {
+    fn symbol(self) -> ColoredString {
         match self {
             Self::Info => "~".cyan(),
             Self::Question => "?".cyan(),
@@ -62,7 +62,11 @@ impl std::fmt::Display for Status {
     }
 }
 
-pub fn status(status: &Status, message: &(impl Display + ?Sized), newline: bool) {
+pub fn status(status: Status, message: &(impl Display + ?Sized), newline: bool) {
+    status_args(status, format_args!("{message}"), newline);
+}
+
+pub fn status_args(status: Status, message: std::fmt::Arguments<'_>, newline: bool) {
     let is_tty = match status {
         Status::Error => *STDERR_IS_TTY,
         _ => *STDOUT_IS_TTY,
@@ -71,9 +75,30 @@ pub fn status(status: &Status, message: &(impl Display + ?Sized), newline: bool)
     let newline_prefix = if newline { "\n" } else { "" };
 
     match status {
-        Status::Error => eprintln!("{newline_prefix}{clear_prefix}[{status}] {message}"),
-        Status::Question => print!("{newline_prefix}{clear_prefix}[{status}] {message}"),
-        _ => println!("{newline_prefix}{clear_prefix}[{status}] {message}"),
+        Status::Error => {
+            let stderr = std::io::stderr();
+            let mut out = stderr.lock();
+            let _ = writeln!(out, "{newline_prefix}{clear_prefix}[{status}] {message}");
+        }
+        Status::Question => {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            if write!(out, "{newline_prefix}{clear_prefix}[{status}] {message}").is_ok()
+                && let Err(err) = out.flush()
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                status_args(
+                    Status::Error,
+                    format_args!("Failed to flush stdout: {err}"),
+                    false,
+                );
+            }
+        }
+        _ => {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            let _ = writeln!(out, "{newline_prefix}{clear_prefix}[{status}] {message}");
+        }
     }
 }
 
@@ -83,11 +108,15 @@ pub fn clear_line() {
         return;
     }
 
-    print!("\r\x1b[2K");
-    if let Err(error) = std::io::stdout().flush() {
-        status(
-            &Status::Error,
-            &format!("Failed to flush stdout: {error}"),
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if let Err(error) = out.write_all(b"\r\x1b[2K").and_then(|()| out.flush())
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        drop(out);
+        status_args(
+            Status::Error,
+            format_args!("Failed to flush stdout: {error}"),
             false,
         );
     }
@@ -96,50 +125,50 @@ pub fn clear_line() {
 #[macro_export]
 macro_rules! log_info {
     ($message:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Info, &($message), false);
+        $crate::io::logger::status($crate::io::logger::Status::Info, &($message), false)
     };
     ($message:expr, $newline:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Info, &($message), $newline);
+        $crate::io::logger::status($crate::io::logger::Status::Info, &($message), $newline)
     };
 }
 
 #[macro_export]
 macro_rules! log_question {
     ($message:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Question, &($message), false);
+        $crate::io::logger::status($crate::io::logger::Status::Question, &($message), false)
     };
     ($message:expr, $newline:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Question, &($message), $newline);
+        $crate::io::logger::status($crate::io::logger::Status::Question, &($message), $newline)
     };
 }
 
 #[macro_export]
 macro_rules! log_success {
     ($message:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Success, &($message), false);
+        $crate::io::logger::status($crate::io::logger::Status::Success, &($message), false)
     };
     ($message:expr, $newline:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Success, &($message), $newline);
+        $crate::io::logger::status($crate::io::logger::Status::Success, &($message), $newline)
     };
 }
 
 #[macro_export]
 macro_rules! log_warn {
     ($message:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Warning, &($message), false);
+        $crate::io::logger::status($crate::io::logger::Status::Warning, &($message), false)
     };
     ($message:expr, $newline:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Warning, &($message), $newline);
+        $crate::io::logger::status($crate::io::logger::Status::Warning, &($message), $newline)
     };
 }
 
 #[macro_export]
 macro_rules! log_error {
     ($message:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Error, &($message), false);
+        $crate::io::logger::status($crate::io::logger::Status::Error, &($message), false)
     };
     ($message:expr, $newline:expr) => {
-        $crate::io::logger::status(&$crate::io::logger::Status::Error, &($message), $newline);
+        $crate::io::logger::status($crate::io::logger::Status::Error, &($message), $newline)
     };
 }
 
@@ -162,5 +191,17 @@ mod tests {
         let clean = sanitize_terminal(dirty);
         assert!(matches!(clean, Cow::Owned(_)));
         assert_eq!(clean, "sub[31m.evil[+] forged2J.com\t");
+    }
+
+    #[test]
+    fn test_log_macros_usable_in_expression_position() {
+        let closures: [fn(); 5] = [
+            || log_info!("info"),
+            || log_warn!("warn"),
+            || log_success!("ok"),
+            || log_error!("err"),
+            || log_question!("q"),
+        ];
+        assert_eq!(closures.len(), 5);
     }
 }

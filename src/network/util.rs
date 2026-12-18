@@ -1,15 +1,16 @@
+use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-#[must_use]
-pub fn ipv4_to_ptr(ip: Ipv4Addr) -> String {
+pub fn write_ipv4_ptr(ip: Ipv4Addr, out: &mut String) {
+    out.clear();
     let [a, b, c, d] = ip.octets();
-    format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+    let _ = write!(out, "{d}.{c}.{b}.{a}.in-addr.arpa");
 }
 
-#[must_use]
-pub fn ipv6_to_ptr(ip: &Ipv6Addr) -> String {
+pub fn write_ipv6_ptr(ip: Ipv6Addr, out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(72);
+    out.clear();
+    out.reserve(72);
     for &byte in ip.octets().iter().rev() {
         out.push(char::from(HEX[usize::from(byte & 0x0F)]));
         out.push('.');
@@ -17,6 +18,19 @@ pub fn ipv6_to_ptr(ip: &Ipv6Addr) -> String {
         out.push('.');
     }
     out.push_str("ip6.arpa");
+}
+
+#[must_use]
+pub fn ipv4_to_ptr(ip: Ipv4Addr) -> String {
+    let mut out = String::with_capacity(30);
+    write_ipv4_ptr(ip, &mut out);
+    out
+}
+
+#[must_use]
+pub fn ipv6_to_ptr(ip: &Ipv6Addr) -> String {
+    let mut out = String::with_capacity(72);
+    write_ipv6_ptr(*ip, &mut out);
     out
 }
 
