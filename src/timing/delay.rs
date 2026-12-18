@@ -43,24 +43,31 @@ impl AdaptiveDelayState {
     fn record_window_sample(&self, success: bool) -> Option<(u32, u32)> {
         let inc = (1u64 << 32) | u64::from(success);
         let prev = self.window_state.0.fetch_add(inc, Ordering::Relaxed);
-        let new_state = prev.wrapping_add(inc);
-        let new_total = u32::try_from(new_state >> 32).unwrap_or(u32::MAX);
+        let new_total = u32::try_from(prev.wrapping_add(inc) >> 32).unwrap_or(u32::MAX);
 
         if new_total < Self::WINDOW_SIZE {
             return None;
         }
 
-        // Only the thread winning the reset CAS acts on the completed window.
-        if self
-            .window_state
-            .0
-            .compare_exchange(new_state, 0, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            let new_successes = u32::try_from(new_state & 0xFFFF_FFFF).unwrap_or(0);
-            Some((new_successes, new_total))
-        } else {
-            None
+        // Only the thread winning the drain CAS acts on the completed window.
+        let mut cur = self.window_state.0.load(Ordering::Relaxed);
+        loop {
+            let total = u32::try_from(cur >> 32).unwrap_or(u32::MAX);
+            if total < Self::WINDOW_SIZE {
+                return None;
+            }
+            match self.window_state.0.compare_exchange_weak(
+                cur,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let successes = u32::try_from(cur & 0xFFFF_FFFF).unwrap_or(0);
+                    return Some((successes, total));
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -297,5 +304,43 @@ mod tests {
         assert_eq!(state.min_delay, 10);
         assert_eq!(state.max_delay, 200);
         assert_eq!(delay.get_delay(), 10);
+    }
+
+    #[test]
+    fn test_adaptive_delay_concurrent_successes_decay_to_min() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let delay = Delay::adaptive(10, 500);
+        let Delay::Adaptive(state) = &delay else {
+            panic!("Expected Adaptive delay");
+        };
+        state.current_delay.0.store(500, Ordering::Relaxed);
+
+        let workers = 8;
+        let samples_per_worker = 100;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for _ in 0..workers {
+            let d = delay.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for _ in 0..samples_per_worker {
+                    d.report_query_result(true);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert!(
+            delay.get_delay() < 100,
+            "Concurrent successes must drain windows and decay delay, got {}",
+            delay.get_delay()
+        );
     }
 }

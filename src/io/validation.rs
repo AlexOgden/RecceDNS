@@ -31,7 +31,7 @@ fn is_valid_tld(tld: &str) -> bool {
     if tld.bytes().all(|b| b.is_ascii_alphabetic()) {
         return true;
     }
-    tld.len() > 4 && tld[..4].eq_ignore_ascii_case("xn--") && is_valid_domain_label(tld)
+    tld.len() > 4 && tld.as_bytes()[..4].eq_ignore_ascii_case(b"xn--") && is_valid_domain_label(tld)
 }
 
 #[must_use]
@@ -632,5 +632,13 @@ mod test {
         let res = validate_dns_resolvers("src");
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("is a directory"));
+    }
+
+    #[test]
+    fn test_non_ascii_tld_byte_boundary_does_not_panic() {
+        for bad in ["example.日本語", "example.a🚀", "example.ümlaut"] {
+            assert!(!is_valid_domain(bad), "Should reject {bad}");
+            assert!(validate_target(bad).is_err(), "Should reject {bad}");
+        }
     }
 }

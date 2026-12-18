@@ -11,6 +11,7 @@ use crate::{
     },
     io::{cli::CommandArgs, json::RecceOutput, logger},
     log_error, log_info,
+    modes::shared_state::resolve_effective_query_types,
     timing::stats::QueryTimer,
 };
 
@@ -43,10 +44,7 @@ pub async fn enumerate_records(cmd_args: &CommandArgs, dns_resolvers: &[SocketAd
         .as_ref()
         .map(|_| RecceOutput::new(cmd_args.target.clone()));
 
-    let query_types: &[QueryType] = match cmd_args.query_types.as_slice() {
-        [] | [QueryType::ANY] => DEFAULT_QUERY_TYPES,
-        qt => qt,
-    };
+    let query_types = resolve_effective_query_types(&cmd_args.query_types, DEFAULT_QUERY_TYPES);
 
     let domain = &cmd_args.target;
     let mut seen_cnames = HashSet::new();
@@ -55,7 +53,7 @@ pub async fn enumerate_records(cmd_args: &CommandArgs, dns_resolvers: &[SocketAd
 
     check_dnssec(&resolver_pool, resolver, domain, cmd_args).await;
 
-    for query_type in query_types {
+    for query_type in &query_types {
         query_timer.start();
         let query_result = resolver_pool
             .resolve(
@@ -199,11 +197,11 @@ async fn process_and_format_record(
         return;
     }
 
-    let query_type_formatted = record.data.to_qtype().to_string().bold().bright_cyan();
+    let query_type_name = record.data.to_qtype().to_string();
     let Some(response_data_string) = format_record_data(
         resolver_pool,
         &record.data,
-        &query_type_formatted,
+        &query_type_name,
         resolver,
         cmd_args,
     )
@@ -218,59 +216,59 @@ async fn process_and_format_record(
 async fn format_record_data(
     resolver_pool: &AsyncResolver,
     data: &RData,
-    query_type_formatted: &str,
+    query_type: &str,
     resolver: SocketAddr,
     cmd_args: &CommandArgs,
 ) -> Option<String> {
     match data {
-        RData::A(a_record) => Some(format_response(query_type_formatted, &a_record.to_string())),
-        RData::AAAA(aaaa_record) => Some(format_response(
-            query_type_formatted,
-            &aaaa_record.to_string(),
-        )),
+        RData::A(a_record) => Some(format_response(query_type, &a_record.to_string())),
+        RData::AAAA(aaaa_record) => Some(format_response(query_type, &aaaa_record.to_string())),
         RData::TXT(txt_data) => Some(format_response(
-            query_type_formatted,
+            query_type,
             &logger::sanitize_terminal(txt_data),
         )),
         RData::CNAME(cname) => Some(format_response(
-            query_type_formatted,
+            query_type,
             &logger::sanitize_terminal(cname),
         )),
-        RData::PTR(ptr) => Some(format_response(
-            query_type_formatted,
-            &logger::sanitize_terminal(ptr),
-        )),
+        RData::PTR(ptr) => Some(format_response(query_type, &logger::sanitize_terminal(ptr))),
         RData::NS(ns_domain) => {
             let clean_ns = logger::sanitize_terminal(ns_domain);
-            let mut result = format_response(query_type_formatted, &clean_ns);
+            let mut result = format_response(query_type, &clean_ns);
             append_ns_ips(resolver_pool, ns_domain, resolver, cmd_args, &mut result).await;
             Some(result)
         }
         RData::MX {
             preference,
             exchange,
-        } => Some(format!(
-            "[{query_type_formatted} {preference} {}]",
-            logger::sanitize_terminal(exchange)
+        } => Some(format_response(
+            query_type,
+            &format!("{preference} {}", logger::sanitize_terminal(exchange)),
         )),
-        RData::SOA(soa) => Some(format!(
-            "[{query_type_formatted} {} {} {} {} {} {} {}]",
-            logger::sanitize_terminal(&soa.mname),
-            logger::sanitize_terminal(&soa.rname),
-            soa.serial,
-            soa.refresh,
-            soa.retry,
-            soa.expire,
-            soa.minimum
+        RData::SOA(soa) => Some(format_response(
+            query_type,
+            &format!(
+                "{} {} {} {} {} {} {}",
+                logger::sanitize_terminal(&soa.mname),
+                logger::sanitize_terminal(&soa.rname),
+                soa.serial,
+                soa.refresh,
+                soa.retry,
+                soa.expire,
+                soa.minimum
+            ),
         )),
         RData::SRV {
             priority,
             weight,
             port,
             target,
-        } => Some(format!(
-            "[{query_type_formatted} {priority} {weight} {port} {}]",
-            logger::sanitize_terminal(target)
+        } => Some(format_response(
+            query_type,
+            &format!(
+                "{priority} {weight} {port} {}",
+                logger::sanitize_terminal(target)
+            ),
         )),
         RData::DNSKEY { .. } => Some(format!("[{} Enabled]", "DNSSEC".bold().bright_cyan())),
         RData::Unknown { .. } => None,
@@ -438,5 +436,51 @@ mod tests {
         let _ = std::fs::remove_file(&json_path);
         assert!(contents.contains("lame.ns.test"));
         assert!(contents.contains("93.184.216.34"));
+    }
+
+    #[tokio::test]
+    async fn test_format_record_data_applies_consistent_type_styling_to_mx_soa_srv() {
+        let pool = AsyncResolver::new(Some(1)).await.unwrap();
+        let addr: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let args = CommandArgs::parse_from(["reccedns", "-m", "b", "-t", "example.com"]);
+
+        let mx = RData::MX {
+            preference: 10,
+            exchange: "mail.example.com".to_string(),
+        };
+        let mx_out = format_record_data(&pool, &mx, "MX", addr, &args)
+            .await
+            .unwrap();
+        assert_eq!(mx_out, format_response("MX", "10 mail.example.com"));
+
+        let soa = RData::SOA(Box::new(crate::dns::protocol::SoaData {
+            mname: "ns1.example.com".to_string(),
+            rname: "hostmaster.example.com".to_string(),
+            serial: 1,
+            refresh: 2,
+            retry: 3,
+            expire: 4,
+            minimum: 5,
+        }));
+        let soa_out = format_record_data(&pool, &soa, "SOA", addr, &args)
+            .await
+            .unwrap();
+        assert_eq!(
+            soa_out,
+            format_response("SOA", "ns1.example.com hostmaster.example.com 1 2 3 4 5")
+        );
+
+        let srv = RData::SRV {
+            priority: 0,
+            weight: 5,
+            port: 443,
+            target: "svc.example.com".to_string(),
+        };
+        let srv_out = format_record_data(&pool, &srv, "SRV", addr, &args)
+            .await
+            .unwrap();
+        assert_eq!(srv_out, format_response("SRV", "0 5 443 svc.example.com"));
+
+        pool.shutdown();
     }
 }

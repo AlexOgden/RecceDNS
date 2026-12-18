@@ -96,8 +96,21 @@ pub fn stream_subdomain_list<P: AsRef<Path>>(file_path: P) -> Result<WordlistStr
 }
 
 /// Read all subdomains from a wordlist into a Vec, sanitizing whitespace and CRLF line endings.
+#[cfg(test)]
 pub fn read_subdomain_list<P: AsRef<Path>>(file_path: P) -> Result<Vec<String>, Error> {
     stream_subdomain_list(file_path)?.collect()
+}
+
+/// Read raw lines from a regular file without domain-label filtering.
+pub fn read_raw_lines<P: AsRef<Path>>(file_path: P) -> Result<Vec<String>, Error> {
+    let file_path_ref = file_path.as_ref();
+    let file = open_regular_file(file_path_ref)?;
+    let display = file_path_ref.display().to_string();
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    reader
+        .lines()
+        .map(|res| res.map_err(|e| Error::ReadError(format!("{display}: {e}"))))
+        .collect()
 }
 
 /// Fast line counter using an 8KB buffer without allocating strings.

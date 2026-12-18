@@ -27,11 +27,14 @@ use crate::{
         cli::{self, CommandArgs},
         interrupt,
         json::RecceOutput,
-        logger, wordlist,
+        logger,
+        validation::is_valid_domain_label,
+        wordlist,
     },
     log_error, log_info, log_success, log_warn,
     modes::shared_state::{
         LookupContext, QueryPlan, print_query_error, print_query_result, recv_batch,
+        resolve_effective_query_types,
     },
     network::http,
 };
@@ -47,14 +50,9 @@ struct TldContext {
     base_domain: String,
 }
 
-const fn resolve_effective_query_types(configured: &[QueryType]) -> &[QueryType] {
-    match configured {
-        [] | [QueryType::ANY] => DEFAULT_QUERY_TYPES,
-        qt => qt,
-    }
-}
-
 pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]) -> Result<()> {
+    anyhow::ensure!(!dns_resolver_list.is_empty(), "No DNS resolvers available");
+
     let interrupted = interrupt::initialize_interrupt_handler()?;
     let tld_list_vec = get_tld_list(cmd_args, &interrupted).await?;
     let target_base_domain = strip_tld(&cmd_args.target, &tld_list_vec);
@@ -94,12 +92,12 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
 
     let start_time = Instant::now();
     let pool = AsyncResolver::new(None).await?;
-    let query_types = resolve_effective_query_types(&cmd_args.query_types);
+    let query_types = resolve_effective_query_types(&cmd_args.query_types, DEFAULT_QUERY_TYPES);
     let shared_context = build_tld_context(
         &pool,
         cmd_args,
         dns_resolver_list,
-        query_types,
+        &query_types,
         target_base_domain.clone(),
     );
 
@@ -324,8 +322,8 @@ fn strip_tld<T: AsRef<str>>(domain: &str, tld_list: impl IntoIterator<Item = T>)
     let normalized = domain.trim().trim_end_matches('.').replace(',', ".");
     let mut tlds: Vec<T> = tld_list.into_iter().collect();
 
-    // Sort so that longer TLDs (e.g. "co.uk") come before shorter ones (e.g. "uk")
-    tlds.sort_by_key(|t| Reverse(t.as_ref().len()));
+    // Sort by normalized TLD length so "co.uk" always precedes "  .uk  ".
+    tlds.sort_by_key(|t| Reverse(t.as_ref().trim().trim_start_matches('.').len()));
 
     for candidate in &tlds {
         let candidate = candidate.as_ref().trim().trim_start_matches('.');
@@ -358,8 +356,12 @@ fn filter_custom_tld_lines(raw_lines: Vec<String>) -> Vec<String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let tld = trimmed.trim_start_matches('.').to_ascii_lowercase();
-        if !tld.is_empty() && seen.insert(tld.clone()) {
+        let tld = trimmed
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !tld.is_empty() && tld.split('.').all(is_valid_domain_label) && seen.insert(tld.clone())
+        {
             cleaned.push(tld);
         }
     }
@@ -372,7 +374,7 @@ async fn get_tld_list(
 ) -> Result<Vec<String>> {
     if let Some(wordlist_path) = &cmd_args.wordlist {
         let path = PathBuf::from(wordlist_path);
-        let raw_lines = tokio::task::spawn_blocking(move || wordlist::read_subdomain_list(&path))
+        let raw_lines = tokio::task::spawn_blocking(move || wordlist::read_raw_lines(&path))
             .await
             .map_err(|e| anyhow::anyhow!("Failed to read TLD wordlist task: {e}"))??;
         let tld_list = filter_custom_tld_lines(raw_lines);
@@ -499,17 +501,20 @@ mod tests {
 
     #[test]
     fn test_resolve_effective_query_types_replaces_any_and_empty() {
-        assert_eq!(resolve_effective_query_types(&[]), DEFAULT_QUERY_TYPES);
         assert_eq!(
-            resolve_effective_query_types(&[QueryType::ANY]),
+            resolve_effective_query_types(&[], DEFAULT_QUERY_TYPES),
             DEFAULT_QUERY_TYPES
         );
         assert_eq!(
-            resolve_effective_query_types(&[QueryType::A]),
+            resolve_effective_query_types(&[QueryType::ANY], DEFAULT_QUERY_TYPES),
+            DEFAULT_QUERY_TYPES
+        );
+        assert_eq!(
+            resolve_effective_query_types(&[QueryType::A], DEFAULT_QUERY_TYPES),
             &[QueryType::A]
         );
         assert_eq!(
-            resolve_effective_query_types(&[QueryType::MX, QueryType::TXT]),
+            resolve_effective_query_types(&[QueryType::MX, QueryType::TXT], DEFAULT_QUERY_TYPES),
             &[QueryType::MX, QueryType::TXT]
         );
     }
@@ -666,5 +671,44 @@ mod tests {
         let json = std::fs::read_to_string(&json_path).unwrap();
         assert!(json.contains("\"domain\": \"example.com\""));
         assert!(!json.contains("\"domain\": \"example.org\""));
+    }
+
+    #[tokio::test]
+    async fn test_get_tld_list_preserves_leading_dots_and_strip_tld_trims_before_sort() {
+        assert_eq!(strip_tld("example.co.uk", ["  .uk  ", "co.uk"]), "example");
+
+        let tld_path =
+            std::env::temp_dir().join(format!("reccedns_dot_tlds_{}.txt", rand::random::<u64>()));
+        std::fs::write(
+            &tld_path,
+            "# comment\n.com\n.co.uk\n  .NET  \ninvalid..tld\n\n",
+        )
+        .unwrap();
+        let _clean_tld = FileCleanup(tld_path.clone());
+
+        let args = CommandArgs::try_parse_from([
+            "reccedns",
+            "-m",
+            "t",
+            "-t",
+            "example.com",
+            "-w",
+            tld_path.to_str().unwrap(),
+            "--quiet",
+            "--json",
+            "out.json",
+        ])
+        .unwrap();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let tlds = get_tld_list(&args, &interrupted).await.unwrap();
+        assert_eq!(tlds, vec!["com", "co.uk", "net"]);
+    }
+
+    #[tokio::test]
+    async fn test_expand_tlds_rejects_empty_resolvers() {
+        let args =
+            CommandArgs::try_parse_from(["reccedns", "-m", "t", "-t", "example.com"]).unwrap();
+        let err = expand_tlds(&args, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("No DNS resolvers available"));
     }
 }

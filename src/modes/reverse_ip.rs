@@ -50,6 +50,8 @@ struct PtrCollectionState {
 }
 
 pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]) -> Result<()> {
+    anyhow::ensure!(!dns_resolver_list.is_empty(), "No DNS resolvers available");
+
     let interrupted = interrupt::initialize_interrupt_handler()?;
     let target_ips = parse_ip_targets(&cmd_args.target)?;
     let total_ips = u64::try_from(target_ips.len()).unwrap_or(u64::MAX);
@@ -863,5 +865,13 @@ mod tests {
                 "2001:db8::1".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_reverse_ip_rejects_empty_resolvers() {
+        let args =
+            clap::Parser::try_parse_from(["reccedns", "-m", "r", "-t", "192.0.2.1"]).unwrap();
+        let err = reverse_ip(&args, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("No DNS resolvers available"));
     }
 }

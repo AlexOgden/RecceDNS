@@ -50,6 +50,30 @@ pub struct QueryFailure {
     pub error: DnsError,
 }
 
+#[must_use]
+pub fn resolve_effective_query_types(
+    configured: &[QueryType],
+    defaults: &[QueryType],
+) -> Vec<QueryType> {
+    if configured.is_empty() {
+        return defaults.to_vec();
+    }
+
+    let mut effective = Vec::with_capacity(configured.len().max(defaults.len()));
+    for &qt in configured {
+        if qt == QueryType::ANY {
+            for &default_qt in defaults {
+                if !effective.contains(&default_qt) {
+                    effective.push(default_qt);
+                }
+            }
+        } else if !effective.contains(&qt) {
+            effective.push(qt);
+        }
+    }
+    effective
+}
+
 impl QueryPlan {
     #[must_use]
     pub fn new(query_types: &[QueryType]) -> Self {
@@ -188,7 +212,12 @@ impl LookupContext {
                         success_resolver = Some(resolver);
                     }
                     for record in packet.answers {
-                        if !aggregated.contains(&record) {
+                        let duplicate = aggregated.iter().any(|existing| {
+                            existing.class == record.class
+                                && existing.data == record.data
+                                && existing.name.eq_ignore_ascii_case(&record.name)
+                        });
+                        if !duplicate {
                             aggregated.push(record);
                         }
                     }
@@ -918,5 +947,104 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn test_resolve_effective_query_types_expands_any_and_deduplicates() {
+        let defaults = [QueryType::A, QueryType::AAAA];
+        assert_eq!(resolve_effective_query_types(&[], &defaults), defaults);
+        assert_eq!(
+            resolve_effective_query_types(&[QueryType::ANY], &defaults),
+            defaults
+        );
+        assert_eq!(
+            resolve_effective_query_types(
+                &[QueryType::MX, QueryType::ANY, QueryType::MX],
+                &defaults
+            ),
+            vec![QueryType::MX, QueryType::A, QueryType::AAAA]
+        );
+        assert_eq!(
+            resolve_effective_query_types(&[QueryType::A, QueryType::A, QueryType::TXT], &defaults),
+            vec![QueryType::A, QueryType::TXT]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_deduplicates_records_ignoring_ttl_and_case() {
+        use std::net::Ipv4Addr;
+        use tokio::net::UdpSocket;
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = socket.recv_from(&mut buf).await {
+                let Ok(mut req_pb) = PacketBuffer::from_slice(&buf[..len]) else {
+                    continue;
+                };
+                let Ok(req) = DnsPacket::from_buffer(&mut req_pb) else {
+                    continue;
+                };
+                let Some(q) = req.questions.first() else {
+                    continue;
+                };
+                let mut resp = DnsPacket::new();
+                resp.header.id = req.header.id;
+                resp.header.response = true;
+                resp.header.rescode = ResultCode::NOERROR;
+                resp.questions.push(q.clone());
+
+                let (name, ttl) = if q.qtype == QueryType::A {
+                    ("ALIAS.EXAMPLE.COM".to_string(), 300)
+                } else {
+                    ("alias.example.com".to_string(), 299)
+                };
+                resp.answers.push(ResourceRecord {
+                    name,
+                    class: 1,
+                    ttl,
+                    data: RData::CNAME("target.example.com".to_string()),
+                });
+                if q.qtype == QueryType::A {
+                    resp.answers.push(ResourceRecord {
+                        name: "target.example.com".to_string(),
+                        class: 1,
+                        ttl: 60,
+                        data: RData::A(Ipv4Addr::new(93, 184, 216, 34)),
+                    });
+                }
+
+                let mut pb = PacketBuffer::new();
+                if resp.write(&mut pb).is_ok() {
+                    let _ = socket.send_to(pb.get_buffer_to_pos(), src).await;
+                }
+            }
+        });
+
+        let resolver_pool = Arc::new(ResolverPool::new(vec![addr], false));
+        let pool = AsyncResolver::new(Some(1)).await.unwrap();
+        let ctx = LookupContext::new(
+            pool,
+            resolver_pool,
+            TransportProtocol::UDP,
+            None,
+            QueryPlan::new(&[QueryType::A, QueryType::AAAA]),
+            true,
+        );
+
+        let (_, records) = ctx.execute_plan("alias.example.com", None).await.unwrap();
+        server_task.abort();
+
+        let cname_count = records
+            .iter()
+            .filter(|r| matches!(r.data, RData::CNAME(_)))
+            .count();
+        assert_eq!(
+            cname_count, 1,
+            "CNAME with differing TTL/case was duplicated"
+        );
+        assert_eq!(records.len(), 2);
     }
 }

@@ -33,7 +33,9 @@ use crate::{
     log_error, log_info, log_question, log_warn,
     modes::shared_state::{
         LookupContext, QueryPlan, print_query_error, print_query_result, recv_batch,
+        resolve_effective_query_types,
     },
+    network::types::TransportProtocol,
     timing::delay::Delay,
 };
 
@@ -56,13 +58,11 @@ pub async fn enumerate_subdomains(
     cmd_args: &CommandArgs,
     dns_resolver_list: &[SocketAddr],
 ) -> Result<()> {
-    let query_types: &[QueryType] = match cmd_args.query_types.as_slice() {
-        [] | [QueryType::ANY] => DEFAULT_QUERY_TYPES,
-        qt => qt,
-    };
+    let query_types = resolve_effective_query_types(&cmd_args.query_types, DEFAULT_QUERY_TYPES);
 
     // Prompt for wildcards before overriding OS SIGINT so Ctrl+C aborts stdin cleanly.
-    let wildcard_records = handle_wildcard_prompt(cmd_args, dns_resolver_list, query_types).await?;
+    let wildcard_records =
+        handle_wildcard_prompt(cmd_args, dns_resolver_list, &query_types).await?;
     let interrupted = interrupt::initialize_interrupt_handler()?;
 
     let mut results_output = cmd_args
@@ -80,7 +80,7 @@ pub async fn enumerate_subdomains(
         .clamp(1, cli::MAX_THREADS);
 
     if !cmd_args.quiet {
-        log_startup_banners(query_types, num_threads);
+        log_startup_banners(&query_types, num_threads);
     }
 
     let mut total_subdomains = count_wordlist_lines(wordlist_path.clone()).await;
@@ -95,7 +95,7 @@ pub async fn enumerate_subdomains(
         &pool,
         cmd_args,
         dns_resolver_list,
-        query_types,
+        &query_types,
         wildcard_records,
     );
 
@@ -815,6 +815,33 @@ fn next_wildcard_fqdn(target: &str) -> String {
     format!("{random_subdomain}.{target}")
 }
 
+async fn probe_wildcard_attempt(
+    resolver_pool: &AsyncResolver,
+    dns_resolvers: &[SocketAddr],
+    fqdn: &str,
+    query_type: &QueryType,
+    transport_protocol: &TransportProtocol,
+    recursion: bool,
+) -> Option<Vec<RData>> {
+    for &resolver in dns_resolvers {
+        match resolver_pool
+            .resolve(resolver, fqdn, query_type, transport_protocol, recursion)
+            .await
+        {
+            Ok(response) if !response.answers.is_empty() => {
+                return Some(response.answers.into_iter().map(|a| a.data).collect());
+            }
+            Ok(_) | Err(DnsError::NoRecordsFound | DnsError::NonExistentDomain) => {
+                return None;
+            }
+            Err(_) => {
+                // Retry probe against next resolver on transport/timeout/RCODE failure.
+            }
+        }
+    }
+    None
+}
+
 async fn check_wildcard_domain(
     args: &CommandArgs,
     dns_resolvers: &[SocketAddr],
@@ -822,22 +849,9 @@ async fn check_wildcard_domain(
 ) -> Result<Option<HashSet<RData>>> {
     const ATTEMPTS: u8 = 3;
 
-    let resolver = *dns_resolvers
-        .first()
-        .ok_or_else(|| anyhow!("No DNS resolvers available"))?;
+    anyhow::ensure!(!dns_resolvers.is_empty(), "No DNS resolvers available");
     let resolver_pool = AsyncResolver::new(Some(1)).await?;
-
-    let effective_types: &[QueryType] = if query_types.is_empty() {
-        DEFAULT_QUERY_TYPES
-    } else {
-        query_types
-    };
-    let mut unique_types = Vec::with_capacity(effective_types.len());
-    for &qt in effective_types {
-        if !unique_types.contains(&qt) {
-            unique_types.push(qt);
-        }
-    }
+    let unique_types = resolve_effective_query_types(query_types, DEFAULT_QUERY_TYPES);
 
     let mut wildcard_detected = false;
     let mut collected_records = HashSet::new();
@@ -847,18 +861,18 @@ async fn check_wildcard_domain(
         let mut type_records = Vec::new();
         for _ in 0..ATTEMPTS {
             let fqdn = next_wildcard_fqdn(&args.target);
-            if let Ok(response) = resolver_pool
-                .resolve(
-                    resolver,
-                    &fqdn,
-                    &query_type,
-                    &args.transport_protocol,
-                    !args.no_recursion,
-                )
-                .await
+            if let Some(answers) = probe_wildcard_attempt(
+                &resolver_pool,
+                dns_resolvers,
+                &fqdn,
+                &query_type,
+                &args.transport_protocol,
+                !args.no_recursion,
+            )
+            .await
             {
                 hits_for_type += 1;
-                type_records.extend(response.answers.into_iter().map(|a| a.data));
+                type_records.extend(answers);
             }
         }
         if hits_for_type >= 2 {
@@ -1301,5 +1315,51 @@ mod tests {
         pool.shutdown();
         assert_eq!(retry_queries, 0);
         assert!(interrupted.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_check_wildcard_ignores_empty_soa_and_fails_over_dead_resolver() {
+        // 1. SOA returning NOERROR with empty answers must NOT trigger wildcard detection.
+        let (soa_addr, soa_task) = spawn_mock_dns_server(|_| (ResultCode::NOERROR, vec![])).await;
+        let wl_path =
+            std::env::temp_dir().join(format!("reccedns_soa_wild_{}.txt", rand::random::<u64>()));
+        std::fs::File::create(&wl_path).unwrap();
+        let _cleanup = FileCleanup(wl_path.clone());
+        let soa_args = make_subdomain_args(&wl_path, soa_addr, &["-q", "SOA", "--no-retry"]);
+        let soa_res = check_wildcard_domain(&soa_args, &[soa_addr], &[QueryType::SOA])
+            .await
+            .unwrap();
+        soa_task.abort();
+        assert_eq!(soa_res, None);
+
+        // 2. Dead first resolver fails over to second live resolver for wildcard probe.
+        let dead_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_socket.local_addr().unwrap();
+        drop(dead_socket);
+
+        let (live_addr, live_task) = spawn_mock_dns_server(|req| {
+            let Some(q) = req.questions.first() else {
+                return (ResultCode::NXDOMAIN, vec![]);
+            };
+            (
+                ResultCode::NOERROR,
+                vec![ResourceRecord {
+                    name: q.name.clone(),
+                    class: 1,
+                    ttl: 60,
+                    data: RData::A(Ipv4Addr::new(198, 51, 100, 42)),
+                }],
+            )
+        })
+        .await;
+
+        let failover_args = make_subdomain_args(&wl_path, live_addr, &["--no-retry"]);
+        let detected =
+            check_wildcard_domain(&failover_args, &[dead_addr, live_addr], &[QueryType::A])
+                .await
+                .unwrap()
+                .expect("Wildcard probe must fail over past dead first resolver");
+        live_task.abort();
+        assert!(detected.contains(&RData::A(Ipv4Addr::new(198, 51, 100, 42))));
     }
 }

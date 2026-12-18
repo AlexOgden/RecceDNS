@@ -136,7 +136,8 @@ impl ResolverEntry {
     }
 
     pub fn disable(&self, until_ms: u64) {
-        self.disabled_until_ms.store(until_ms, Ordering::Release);
+        self.disabled_until_ms
+            .fetch_max(until_ms, Ordering::Release);
     }
 
     #[must_use]
@@ -203,12 +204,23 @@ impl ResolverEntry {
                     Some((cur * 9) / 10)
                 });
 
-        let failures = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if failures >= threshold {
-            self.consecutive_failures.store(0, Ordering::Relaxed);
-            Some(self.cooldown_count.fetch_add(1, Ordering::Relaxed))
-        } else {
-            None
+        let effective_threshold = threshold.max(1);
+        let mut cur = self.consecutive_failures.load(Ordering::Relaxed);
+        loop {
+            let next_failures = cur.saturating_add(1);
+            let tripped = next_failures >= effective_threshold;
+            let new_val = if tripped { 0 } else { next_failures };
+            match self.consecutive_failures.compare_exchange_weak(
+                cur,
+                new_val,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return tripped.then(|| self.cooldown_count.fetch_add(1, Ordering::Relaxed));
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -1252,5 +1264,44 @@ mod tests {
         }
         assert_eq!(tcp_permits.len(), MAX_TCP_CONNECTIONS_PER_RESOLVER);
         assert!(tcp_pool.try_acquire_permit(addr).is_none());
+    }
+
+    #[test]
+    fn test_record_failure_concurrent_trips_exact_cooldowns_and_disable_is_monotonic() {
+        use std::sync::{Barrier, atomic::AtomicUsize};
+        use std::thread;
+
+        let entry = Arc::new(ResolverEntry::with_max_in_flight(
+            resolver("1.1.1.1"),
+            ResolverPool::DEFAULT_MAX_IN_FLIGHT,
+        ));
+        entry.disable(5000);
+        entry.disable(2000);
+        assert_eq!(entry.disabled_until_ms.load(Ordering::Acquire), 5000);
+
+        let workers = 9;
+        let barrier = Arc::new(Barrier::new(workers));
+        let trips = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(workers);
+
+        for _ in 0..workers {
+            let e = Arc::clone(&entry);
+            let b = Arc::clone(&barrier);
+            let t = Arc::clone(&trips);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                if e.record_failure(3).is_some() {
+                    t.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(trips.load(Ordering::Relaxed), 3);
+        assert_eq!(entry.cooldown_count.load(Ordering::Relaxed), 3);
+        assert_eq!(entry.consecutive_failures.load(Ordering::Relaxed), 0);
     }
 }
