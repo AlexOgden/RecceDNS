@@ -3,6 +3,9 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use thiserror::Error;
 
+const MAX_FQDN_LEN: usize = 253;
+const MAX_LABEL_LEN: usize = 63;
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Wordlist file not found: {0}")]
@@ -15,41 +18,80 @@ pub enum Error {
 pub struct WordlistStream {
     lines: io::Lines<BufReader<File>>,
     file_path: String,
+    failed: bool,
+}
+
+fn is_valid_wordlist_entry(entry: &str) -> bool {
+    !entry.is_empty()
+        && entry.len() <= MAX_FQDN_LEN
+        && entry
+            .split('.')
+            .all(|label| !label.is_empty() && label.len() <= MAX_LABEL_LEN)
 }
 
 impl Iterator for WordlistStream {
     type Item = Result<String, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+
         loop {
             let line_result = self.lines.next()?;
             match line_result {
                 Ok(line) => {
-                    let sanitized = line.trim_matches(|c: char| c == '\r' || c == '\n').trim();
-                    if !sanitized.is_empty() && sanitized.len() < 64 {
+                    let sanitized = line.trim_start_matches('\u{FEFF}').trim();
+                    if is_valid_wordlist_entry(sanitized) {
                         return Some(Ok(sanitized.to_string()));
                     }
                 }
-                Err(_) => {
-                    return Some(Err(Error::ReadError(self.file_path.clone())));
+                Err(e) => {
+                    self.failed = true;
+                    return Some(Err(Error::ReadError(format!("{}: {e}", self.file_path))));
                 }
             }
         }
     }
 }
 
+fn open_regular_file(file_path_ref: &Path) -> Result<File, Error> {
+    let display = file_path_ref.display().to_string();
+    let pre_meta = std::fs::metadata(file_path_ref).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Error::FileNotFound(display.clone()),
+        _ => Error::ReadError(format!("{display}: {e}")),
+    })?;
+    if !pre_meta.is_file() {
+        return Err(Error::ReadError(format!(
+            "{display}: path is not a regular file"
+        )));
+    }
+
+    let file = File::open(file_path_ref).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Error::FileNotFound(display.clone()),
+        _ => Error::ReadError(format!("{display}: {e}")),
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| Error::ReadError(format!("{display}: {e}")))?;
+    if !meta.is_file() {
+        return Err(Error::ReadError(format!(
+            "{display}: path is not a regular file"
+        )));
+    }
+    Ok(file)
+}
+
 /// Open a wordlist for streaming without loading the entire file into memory.
 pub fn stream_subdomain_list<P: AsRef<Path>>(file_path: P) -> Result<WordlistStream, Error> {
     let file_path_ref = file_path.as_ref();
-    let file = File::open(file_path_ref).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => Error::FileNotFound(file_path_ref.display().to_string()),
-        _ => Error::ReadError(file_path_ref.display().to_string()),
-    })?;
+    let file = open_regular_file(file_path_ref)?;
 
     let reader = BufReader::with_capacity(64 * 1024, file);
     Ok(WordlistStream {
         lines: reader.lines(),
         file_path: file_path_ref.display().to_string(),
+        failed: false,
     })
 }
 
@@ -61,10 +103,7 @@ pub fn read_subdomain_list<P: AsRef<Path>>(file_path: P) -> Result<Vec<String>, 
 /// Fast line counter using an 8KB buffer without allocating strings.
 pub fn count_lines<P: AsRef<Path>>(file_path: P) -> Result<u64, Error> {
     let file_path_ref = file_path.as_ref();
-    let mut file = File::open(file_path_ref).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => Error::FileNotFound(file_path_ref.display().to_string()),
-        _ => Error::ReadError(file_path_ref.display().to_string()),
-    })?;
+    let mut file = open_regular_file(file_path_ref)?;
 
     let mut buf = [0u8; 8 * 1024];
     let mut count = 0u64;
@@ -73,7 +112,7 @@ pub fn count_lines<P: AsRef<Path>>(file_path: P) -> Result<u64, Error> {
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|_| Error::ReadError(file_path_ref.display().to_string()))?;
+            .map_err(|e| Error::ReadError(format!("{}: {e}", file_path_ref.display())))?;
         if n == 0 {
             break;
         }
@@ -102,8 +141,9 @@ mod tests {
         let test_file = dir.join("test_reccedns_wordlist_crlf.txt");
         {
             let mut f = File::create(&test_file).unwrap();
-            f.write_all(b"admin\r\napi\r\n\r\n  portal  \r\n").unwrap();
-            // A line > 63 chars that should be filtered out
+            f.write_all(b"\xEF\xBB\xBFadmin\r\napi\r\n\r\n  portal  \r\n")
+                .unwrap();
+            // A single label > 63 chars that should be filtered out
             f.write_all(b"a".repeat(64).as_slice()).unwrap();
             f.write_all(b"\r\nwww\n").unwrap();
         }
@@ -148,5 +188,29 @@ mod tests {
         let count = count_lines(&test_file).unwrap();
         let _ = std::fs::remove_file(&test_file);
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn test_rejects_directory_and_preserves_multilabel_entry() {
+        assert!(matches!(
+            stream_subdomain_list(std::env::temp_dir()),
+            Err(Error::ReadError(_))
+        ));
+        assert!(matches!(
+            count_lines(std::env::temp_dir()),
+            Err(Error::ReadError(_))
+        ));
+
+        let path = std::env::temp_dir().join(format!(
+            "test_reccedns_multilabel_{}.txt",
+            rand::random::<u64>()
+        ));
+        let multi = format!("{}.{}", "a".repeat(40), "b".repeat(40));
+        assert!(multi.len() > 63);
+        std::fs::write(&path, format!("{multi}\n")).unwrap();
+
+        let loaded = read_subdomain_list(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded, vec![multi]);
     }
 }

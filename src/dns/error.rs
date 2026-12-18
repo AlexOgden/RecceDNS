@@ -5,7 +5,7 @@ use thiserror::Error;
 pub enum DnsError {
     #[error("No records found")]
     NoRecordsFound,
-    #[error("None existent domain")]
+    #[error("Non-existent domain")]
     NonExistentDomain,
     #[error("Nameserver Error: {0}")]
     Nameserver(String),

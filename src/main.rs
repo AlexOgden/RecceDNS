@@ -15,11 +15,13 @@ use network::types::TransportProtocol;
 async fn main() -> Result<()> {
     let cmd_args = io::cli::get_parsed_args();
 
-    if !cmd_args.no_welcome {
+    if !cmd_args.no_welcome && !cmd_args.quiet {
         io::cli::print_ascii_art();
     }
     let dns_resolvers = initialize_dns_resolvers(&cmd_args).await?;
-    log_argument_info(&cmd_args);
+    if !cmd_args.quiet {
+        log_argument_info(&cmd_args);
+    }
 
     match cmd_args.operation_mode {
         OperationMode::BasicEnumeration => {
@@ -47,13 +49,20 @@ fn log_argument_info(cmd_args: &cli::CommandArgs) {
 }
 
 async fn initialize_dns_resolvers(cmd_args: &cli::CommandArgs) -> Result<Vec<SocketAddr>> {
-    let no_dns_check =
-        matches!(cmd_args.operation_mode, OperationMode::CertSearch) || cmd_args.no_dns_check;
+    if cmd_args.operation_mode == OperationMode::CertSearch {
+        return Ok(Vec::new());
+    }
+
+    let dns_resolvers = cmd_args
+        .dns_resolvers
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("DNS resolvers must be provided for this operation mode"))?;
 
     network::check::initialize_resolvers(
-        &cmd_args.dns_resolvers,
-        no_dns_check,
+        dns_resolvers,
+        cmd_args.no_dns_check,
         &cmd_args.transport_protocol,
+        cmd_args.quiet,
     )
     .await
 }

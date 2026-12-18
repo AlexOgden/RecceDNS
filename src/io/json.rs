@@ -1,11 +1,13 @@
 use anyhow::Result;
 use serde::Serialize;
 use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use crate::dns::protocol::ResourceRecord;
 use crate::log_info;
 
+#[cfg(test)]
 pub trait Output {
     fn write_to_file(&self, output_file: &str) -> Result<()>;
 }
@@ -23,13 +25,14 @@ pub struct RecceResult {
     pub records: Vec<ResourceRecord>,
 }
 
+#[cfg(test)]
 impl Output for RecceOutput {
     fn write_to_file(&self, output_file: &str) -> Result<()> {
-        write_json(&self, output_file)
+        write_json(&self, output_file, false)
     }
 }
 
-fn write_json<T: Serialize>(data: &T, output_file: &str) -> Result<()> {
+fn write_json<T: Serialize>(data: &T, output_file: &str, quiet: bool) -> Result<()> {
     let output_file = if Path::new(output_file)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
@@ -40,9 +43,13 @@ fn write_json<T: Serialize>(data: &T, output_file: &str) -> Result<()> {
     };
 
     let file = File::create(&output_file)?;
-    serde_json::to_writer_pretty(file, data)?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, data)?;
+    writer.flush()?;
 
-    log_info!(format!("JSON output written to: {}", output_file));
+    if !quiet {
+        log_info!(format!("JSON output written to: {}", output_file));
+    }
 
     Ok(())
 }
@@ -57,5 +64,60 @@ impl RecceOutput {
 
     pub fn add_result(&mut self, domain: String, records: Vec<ResourceRecord>) {
         self.results.push(RecceResult { domain, records });
+    }
+
+    pub async fn write_to_file_async(self, output_file: &str, quiet: bool) -> Result<()> {
+        let path = output_file.to_owned();
+        tokio::task::spawn_blocking(move || write_json(&self, &path, quiet))
+            .await
+            .map_err(|e| anyhow::anyhow!("JSON write task failed: {e}"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FileCleanup(std::path::PathBuf);
+    impl Drop for FileCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_write_to_file_appends_json_extension() {
+        let base_path =
+            std::env::temp_dir().join(format!("reccedns_json_sync_{}", rand::random::<u32>()));
+        let expected_path = base_path.with_extension("json");
+        let _cleanup = FileCleanup(expected_path.clone());
+
+        let mut output = RecceOutput::new("example.com".to_string());
+        output.add_result("www.example.com".to_string(), vec![]);
+        output.write_to_file(base_path.to_str().unwrap()).unwrap();
+
+        let contents = std::fs::read_to_string(&expected_path).unwrap();
+        assert!(contents.contains("\"target\": \"example.com\""));
+        assert!(contents.contains("\"domain\": \"www.example.com\""));
+    }
+
+    #[tokio::test]
+    async fn test_write_to_file_async_preserves_json_extension() {
+        let path = std::env::temp_dir().join(format!(
+            "reccedns_json_async_{}.JSON",
+            rand::random::<u32>()
+        ));
+        let _cleanup = FileCleanup(path.clone());
+
+        let mut output = RecceOutput::new("example.org".to_string());
+        output.add_result("api.example.org".to_string(), vec![]);
+        output
+            .write_to_file_async(path.to_str().unwrap(), true)
+            .await
+            .unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("\"target\": \"example.org\""));
+        assert!(contents.contains("\"domain\": \"api.example.org\""));
     }
 }
