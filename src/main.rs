@@ -53,16 +53,14 @@ async fn initialize_dns_resolvers(cmd_args: &cli::CommandArgs) -> Result<Vec<Soc
         return Ok(Vec::new());
     }
 
-    let dns_resolvers = cmd_args
-        .dns_resolvers
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("DNS resolvers must be provided for this operation mode"))?;
-
     network::check::initialize_resolvers(
-        dns_resolvers,
-        cmd_args.no_dns_check,
+        cmd_args.dns_resolvers.as_deref(),
         &cmd_args.transport_protocol,
-        cmd_args.quiet,
+        network::check::ResolverInitOptions {
+            no_dns_check: cmd_args.no_dns_check,
+            no_public_fallback: cmd_args.no_public_fallback,
+            quiet: cmd_args.quiet,
+        },
     )
     .await
 }

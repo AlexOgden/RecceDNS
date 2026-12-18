@@ -43,7 +43,8 @@ pub struct CommandArgs {
     #[arg(short, long, required = true, value_parser = validation::validate_target, env = "RECCEDNS_TARGET")]
     pub target: String,
 
-    /// IPv4 Address of the DNS resolver(s) to use (comma-separated), or path to a file containing a list of resolvers
+    /// IPv4 address(es) of DNS resolver(s) (comma-separated) or path to a resolver file.
+    /// When omitted, auto-detects OS IPv4 resolvers with built-in public fallback.
     #[arg(short, long, value_parser = validate_dns_resolvers, required = false, env = "RECCEDNS_DNS_RESOLVERS")]
     pub dns_resolvers: Option<String>,
 
@@ -119,6 +120,10 @@ pub struct CommandArgs {
     #[arg(long, env = "RECCEDNS_NO_DNS_CHECK")]
     pub no_dns_check: bool,
 
+    /// Don't fall back to built-in public DNS resolvers when system resolvers are unavailable
+    #[arg(long, env = "RECCEDNS_NO_PUBLIC_FALLBACK")]
+    pub no_public_fallback: bool,
+
     /// Don't request recursion in DNS queries
     #[arg(long, env = "RECCEDNS_NO_RECURSION")]
     pub no_recursion: bool,
@@ -146,10 +151,6 @@ pub struct CommandArgs {
 
 impl CommandArgs {
     pub fn validate(&self) -> Result<(), String> {
-        if self.operation_mode != OperationMode::CertSearch && self.dns_resolvers.is_none() {
-            return Err("The argument '--dns-resolvers <DNS_RESOLVERS>' is required for this operation mode".to_string());
-        }
-
         if self.operation_mode == OperationMode::SubdomainEnumeration && self.wordlist.is_none() {
             return Err("The argument '--wordlist <WORDLIST>' is required when the operation mode is 'subdomain'".to_string());
         }
@@ -306,18 +307,40 @@ mod tests {
     }
 
     #[test]
-    fn test_dns_modes_require_dns_resolvers() {
-        for mode in ["b", "s", "r", "t"] {
-            let mut raw_flags = vec!["reccedns", "-m", mode, "-t", "example.com"];
+    fn test_all_modes_allow_omitting_dns_resolvers() {
+        for (mode, target) in [
+            ("b", "example.com"),
+            ("s", "example.com"),
+            ("r", "1.1.1.1"),
+            ("t", "example.com"),
+            ("c", "example.com"),
+        ] {
+            let mut raw_flags = vec!["reccedns", "-m", mode, "-t", target];
             if mode == "s" {
                 raw_flags.extend(["-w", "wordlist.txt"]);
             }
             let args = CommandArgs::try_parse_from(raw_flags).unwrap();
+            assert!(args.dns_resolvers.is_none());
             assert!(
-                args.validate().is_err(),
-                "Mode '{mode}' should require -d/--dns-resolvers"
+                args.validate().is_ok(),
+                "Mode '{mode}' should allow omitting -d/--dns-resolvers"
             );
         }
+    }
+
+    #[test]
+    fn test_no_public_fallback_flag() {
+        let args = CommandArgs::try_parse_from([
+            "reccedns",
+            "-m",
+            "b",
+            "-t",
+            "example.com",
+            "--no-public-fallback",
+        ])
+        .unwrap();
+        assert!(args.no_public_fallback);
+        assert!(args.validate().is_ok());
     }
 
     #[test]

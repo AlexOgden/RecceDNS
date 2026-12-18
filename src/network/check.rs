@@ -13,10 +13,13 @@ use rand::distr::Alphanumeric;
 use tokio::task::JoinSet;
 
 use crate::{
-    dns::{async_resolver::AsyncResolver, protocol::QueryType},
+    dns::{DEFAULT_DNS_PORT, async_resolver::AsyncResolver, protocol::QueryType},
     io::{cli::PROGRESS_TICK_CHARS, validation::parse_ipv4_with_port},
     log_error, log_info, log_success, log_warn,
-    network::types::TransportProtocol,
+    network::{
+        system_dns::{self, ResolverSource},
+        types::TransportProtocol,
+    },
 };
 
 const ROOT_SERVER: &str = "root-servers.net";
@@ -411,28 +414,126 @@ pub async fn filter_working_resolvers(
     check_dns_resolvers(dns_resolvers, transport_protocol, quiet).await
 }
 
-/// Full initialization pipeline for DNS resolvers:
-/// loads from file or comma-separated string, parses and deduplicates,
-/// checks resolvers concurrently (unless `no_dns_check` is true), reports stats,
-/// and ensures at least one working resolver is available.
-pub async fn initialize_resolvers(
-    dns_resolvers_arg: &str,
-    no_dns_check: bool,
-    transport_protocol: &TransportProtocol,
-    quiet: bool,
-) -> Result<Vec<SocketAddr>> {
-    let arg_owned = dns_resolvers_arg.to_owned();
-    let resolvers =
-        tokio::task::spawn_blocking(move || load_resolvers_with_quiet(&arg_owned, quiet))
-            .await
-            .map_err(|e| anyhow!("Resolver loading task failed: {e}"))??;
-    ensure!(
-        !resolvers.is_empty(),
-        "No DNS resolvers provided! At least one resolver must be specified."
-    );
+/// Options controlling DNS resolver discovery, health checks, and fallback behavior.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResolverInitOptions {
+    pub no_dns_check: bool,
+    pub no_public_fallback: bool,
+    pub quiet: bool,
+}
 
-    let working_resolvers =
-        filter_working_resolvers(no_dns_check, transport_protocol, &resolvers, quiet).await;
+fn format_resolver_list(resolvers: &[SocketAddr]) -> String {
+    resolvers
+        .iter()
+        .map(|addr| {
+            if addr.port() == DEFAULT_DNS_PORT {
+                addr.ip().to_string()
+            } else {
+                addr.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Full initialization pipeline for DNS resolvers:
+/// - When `dns_resolvers_arg` is `Some`, loads from file or comma-separated string,
+///   parses and deduplicates, checks resolvers concurrently (unless `no_dns_check`),
+///   and never falls back to public resolvers.
+/// - When `dns_resolvers_arg` is `None`, auto-discovers OS IPv4 resolvers and falls back
+///   to built-in public resolvers if none are found or none are operational (unless
+///   `no_public_fallback` is set).
+pub async fn initialize_resolvers(
+    dns_resolvers_arg: Option<&str>,
+    transport_protocol: &TransportProtocol,
+    options: ResolverInitOptions,
+) -> Result<Vec<SocketAddr>> {
+    if let Some(arg) = dns_resolvers_arg {
+        let arg_owned = arg.to_owned();
+        let quiet = options.quiet;
+        let resolvers =
+            tokio::task::spawn_blocking(move || load_resolvers_with_quiet(&arg_owned, quiet))
+                .await
+                .map_err(|e| anyhow!("Resolver loading task failed: {e}"))??;
+        ensure!(
+            !resolvers.is_empty(),
+            "No DNS resolvers provided! At least one resolver must be specified."
+        );
+
+        let working_resolvers = filter_working_resolvers(
+            options.no_dns_check,
+            transport_protocol,
+            &resolvers,
+            options.quiet,
+        )
+        .await;
+
+        ensure!(
+            !working_resolvers.is_empty(),
+            "No working DNS resolvers found! At least one resolver must be operational."
+        );
+
+        return Ok(working_resolvers);
+    }
+
+    let no_public_fallback = options.no_public_fallback;
+    let discovered =
+        tokio::task::spawn_blocking(move || system_dns::load_default_resolvers(no_public_fallback))
+            .await
+            .map_err(|e| anyhow!("System DNS discovery task failed: {e}"))?
+            .ok_or_else(|| {
+                anyhow!(
+                    "No system IPv4 DNS resolvers found and public fallback is disabled. Provide resolvers via -d/--dns-resolvers."
+                )
+            })?;
+
+    if !options.quiet {
+        let formatted = format_resolver_list(&discovered.resolvers);
+        match discovered.source {
+            ResolverSource::System => {
+                log_info!(format!(
+                    "Using {} system DNS resolver(s): {formatted}",
+                    discovered.resolvers.len()
+                ));
+            }
+            ResolverSource::PublicFallback => {
+                log_info!(format!(
+                    "No system IPv4 DNS resolvers found; using {} built-in public resolver(s): {formatted}",
+                    discovered.resolvers.len()
+                ));
+            }
+        }
+    }
+
+    let mut working_resolvers = filter_working_resolvers(
+        options.no_dns_check,
+        transport_protocol,
+        &discovered.resolvers,
+        options.quiet,
+    )
+    .await;
+
+    if working_resolvers.is_empty()
+        && discovered.source == ResolverSource::System
+        && !options.no_dns_check
+    {
+        ensure!(
+            !options.no_public_fallback,
+            "No working system DNS resolvers found and public fallback is disabled."
+        );
+
+        let fallback = system_dns::default_public_resolvers();
+        if !options.quiet {
+            log_warn!(format!(
+                "System DNS resolvers unavailable; falling back to {} built-in public resolver(s): {}",
+                fallback.len(),
+                format_resolver_list(&fallback)
+            ));
+        }
+
+        working_resolvers =
+            filter_working_resolvers(false, transport_protocol, &fallback, options.quiet).await;
+    }
 
     ensure!(
         !working_resolvers.is_empty(),
@@ -687,15 +788,46 @@ mod tests {
         ));
         std::fs::write(&tmp, "1.1.1.1\n8.8.8.8:5353\n1.1.1.1:53\n").unwrap();
 
-        let loaded =
-            initialize_resolvers(tmp.to_str().unwrap(), true, &TransportProtocol::UDP, true)
-                .await
-                .unwrap();
+        let loaded = initialize_resolvers(
+            Some(tmp.to_str().unwrap()),
+            &TransportProtocol::UDP,
+            ResolverInitOptions {
+                no_dns_check: true,
+                no_public_fallback: false,
+                quiet: true,
+            },
+        )
+        .await
+        .unwrap();
         let _ = std::fs::remove_file(&tmp);
 
         assert_eq!(
             loaded,
             vec![make_addr([1, 1, 1, 1], 53), make_addr([8, 8, 8, 8], 5353)]
         );
+    }
+
+    #[tokio::test]
+    async fn test_initialize_resolvers_auto_discovery_no_dns_check() {
+        let loaded = initialize_resolvers(
+            None,
+            &TransportProtocol::UDP,
+            ResolverInitOptions {
+                no_dns_check: true,
+                no_public_fallback: false,
+                quiet: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_ne!(loaded.len(), 0);
+        assert!(loaded.iter().all(SocketAddr::is_ipv4));
+    }
+
+    #[test]
+    fn test_format_resolver_list_hides_default_port() {
+        let list = [make_addr([1, 1, 1, 1], 53), make_addr([8, 8, 8, 8], 5353)];
+        assert_eq!(format_resolver_list(&list), "1.1.1.1, 8.8.8.8:5353");
     }
 }
