@@ -45,6 +45,14 @@ const fn classify_dns_error(error: &DnsError) -> AttemptClassification {
     }
 }
 
+#[must_use]
+pub const fn is_retryable_dns_error(error: &DnsError) -> bool {
+    matches!(
+        classify_dns_error(error),
+        AttemptClassification::ResolverFailure
+    )
+}
+
 #[derive(Clone)]
 pub struct QueryPlan {
     pub primary: QueryType,
@@ -182,6 +190,20 @@ impl LookupContext {
     pub const fn with_retries(mut self, retries: usize) -> Self {
         self.max_retries = retries;
         self
+    }
+
+    #[must_use]
+    pub fn with_retry_pass(&self, delay: Option<delay::Delay>, max_retries: usize) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            resolver_pool: Arc::clone(&self.resolver_pool),
+            transport: self.transport.clone(),
+            delay,
+            query_plan: self.query_plan.clone(),
+            recursion: self.recursion,
+            query_counter: Arc::new(AtomicU64::new(0)),
+            max_retries,
+        }
     }
 
     #[must_use]

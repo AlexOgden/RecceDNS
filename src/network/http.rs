@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, sync::LazyLock, time::Duration};
+use std::{fmt::Write as _, time::Duration};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
@@ -9,31 +9,34 @@ use hyper::{
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::{self, Client, connect::HttpConnector},
-    rt::TokioExecutor,
+    rt::{TokioExecutor, TokioTimer},
 };
 use thiserror::Error;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_POOL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_IDLE_PER_HOST: usize = 4;
 const DEFAULT_MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
 
-static HTTPS_CLIENT: LazyLock<Client<HttpsConnector<HttpConnector>, Empty<Bytes>>> =
-    LazyLock::new(|| {
-        let mut http = HttpConnector::new();
-        // Required so wrap_connector accepts https:// URIs instead of rejecting non-HTTP schemes.
-        http.enforce_http(false);
-        http.set_connect_timeout(Some(CONNECT_TIMEOUT));
+fn build_https_client() -> Client<HttpsConnector<HttpConnector>, Empty<Bytes>> {
+    let mut http = HttpConnector::new();
+    // Required so wrap_connector accepts https:// URIs instead of rejecting non-HTTP schemes.
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(CONNECT_TIMEOUT));
 
-        let https = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_only()
-            .enable_http1()
-            .wrap_connector(http);
+    let https = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_only()
+        .enable_http1()
+        .wrap_connector(http);
 
-        Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build(https)
-    });
+    Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(IDLE_POOL_TIMEOUT)
+        .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
+        .build(https)
+}
 
 #[derive(Error, Debug)]
 pub enum HttpError {
@@ -102,8 +105,10 @@ async fn get_bytes_with_limit(url: &str, max_body_bytes: usize) -> Result<Bytes,
         .body(Empty::<Bytes>::new())
         .map_err(HttpError::BuildRequest)?;
 
+    let client = build_https_client();
+
     tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let response = HTTPS_CLIENT
+        let response = client
             .request(request)
             .await
             .map_err(HttpError::Transport)?;
@@ -184,8 +189,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_bytes_rejects_plaintext_http_and_invalid_uri() {
-        let _ = LazyLock::force(&HTTPS_CLIENT);
-
         let plaintext = get_bytes("http://example.com").await;
         assert!(matches!(plaintext, Err(HttpError::InvalidUrl { .. })));
 

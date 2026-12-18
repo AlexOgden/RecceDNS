@@ -32,13 +32,16 @@ pub enum SearchError {
 
     #[error("failed to parse JSON response: {0}")]
     JsonParse(#[from] serde_json::Error),
+
+    #[error("JSON parse task failed: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 impl SearchError {
     const fn is_retryable(&self) -> bool {
         match self {
             Self::Http(err) => err.is_retryable(),
-            Self::JsonParse(_) => false,
+            Self::JsonParse(_) | Self::TaskJoin(_) => false,
         }
     }
 }
@@ -69,10 +72,16 @@ pub async fn search_certificates(cmd_args: &CommandArgs) -> Result<()> {
     };
 
     let entries = fetch_entries_with_retries(cmd_args, &target_clean, max_attempts).await?;
-    let mut subdomains: Vec<String> = get_subdomains(&entries, &target_clean)
-        .into_iter()
-        .collect();
-    subdomains.sort_unstable();
+    let target_for_extract = target_clean.clone();
+    let subdomains: Vec<String> = tokio::task::spawn_blocking(move || {
+        let mut names: Vec<String> = get_subdomains(&entries, &target_for_extract)
+            .into_iter()
+            .collect();
+        names.sort_unstable();
+        names
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Subdomain extraction task failed: {e}"))?;
 
     if !cmd_args.quiet {
         let clean_target = logger::sanitize_terminal(&target_clean);
@@ -164,7 +173,9 @@ async fn get_results_entries(target_domain: &str) -> Result<Vec<CrtEntry>, Searc
     let url = format!("{CRTSH_URL}{}", http::encode_query_component(target_domain));
     let body_bytes = http::get_bytes(&url).await?;
 
-    serde_json::from_slice(&body_bytes).map_err(SearchError::JsonParse)
+    tokio::task::spawn_blocking(move || serde_json::from_slice(&body_bytes))
+        .await?
+        .map_err(SearchError::JsonParse)
 }
 
 fn extract_subdomain_prefix(raw_name: &str, target_clean: &str, suffix: &str) -> Option<String> {

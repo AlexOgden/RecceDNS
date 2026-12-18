@@ -11,10 +11,15 @@ use anyhow::Result;
 use io::cli::{self, OperationMode};
 use network::types::TransportProtocol;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cmd_args = io::cli::get_parsed_args();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run(cmd_args))
+}
 
+async fn run(cmd_args: cli::CommandArgs) -> Result<()> {
     if !cmd_args.no_welcome && !cmd_args.quiet {
         io::cli::print_ascii_art();
     }

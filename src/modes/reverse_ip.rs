@@ -1,10 +1,7 @@
 use std::{
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -12,7 +9,10 @@ use anyhow::Result;
 use colored::Colorize;
 use indicatif::ProgressBar;
 use thiserror::Error;
-use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinSet,
+};
 
 use crate::{
     dns::{
@@ -23,7 +23,7 @@ use crate::{
     },
     io::{
         cli::{self, CommandArgs},
-        interrupt,
+        interrupt::{self, InterruptHandle},
         json::RecceOutput,
         logger,
     },
@@ -52,7 +52,7 @@ struct PtrCollectionState {
 pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]) -> Result<()> {
     anyhow::ensure!(!dns_resolver_list.is_empty(), "No DNS resolvers available");
 
-    let interrupted = interrupt::initialize_interrupt_handler()?;
+    let interrupted = interrupt::initialize_interrupt_handler();
     let target_ips = parse_ip_targets(&cmd_args.target)?;
     let total_ips = u64::try_from(target_ips.len()).unwrap_or(u64::MAX);
 
@@ -93,9 +93,12 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
         .with_retries(usize::from(!cmd_args.no_retry)),
     );
 
-    let rx = spawn_ptr_workers(target_ips, &lookup_ctx, slot_limit, &interrupted);
+    let (rx, mut workers) = spawn_ptr_workers(target_ips, &lookup_ctx, slot_limit, &interrupted);
     let state =
         collect_ptr_results(rx, cmd_args, total_ips, progress_bar.as_ref(), &interrupted).await;
+
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
 
     if let Some(pb) = progress_bar {
         pb.finish_and_clear();
@@ -128,13 +131,14 @@ fn spawn_ptr_workers(
     target_ips: IpTargets,
     lookup_ctx: &Arc<LookupContext>,
     slot_limit: usize,
-    interrupted: &Arc<AtomicBool>,
-) -> mpsc::Receiver<PtrQueryOutcome> {
+    interrupted: &InterruptHandle,
+) -> (mpsc::Receiver<PtrQueryOutcome>, JoinSet<()>) {
     const WORKER_BATCH_SIZE: usize = 8;
 
+    let mut tasks = JoinSet::new();
     if target_ips.is_empty() {
         let (_tx, rx) = mpsc::channel(1);
-        return rx;
+        return (rx, tasks);
     }
 
     let target_count = target_ips.len();
@@ -145,10 +149,10 @@ fn spawn_ptr_workers(
     let work_cap = worker_count.saturating_mul(2).clamp(32, 2048);
     let (work_tx, work_rx) = mpsc::channel(work_cap);
 
-    let feeder_interrupted = Arc::clone(interrupted);
-    tokio::spawn(async move {
+    let feeder_interrupted = interrupted.clone();
+    tasks.spawn(async move {
         for ip in target_ips {
-            if feeder_interrupted.load(Ordering::SeqCst) || work_tx.send(ip).await.is_err() {
+            if feeder_interrupted.is_interrupted() || work_tx.send(ip).await.is_err() {
                 break;
             }
         }
@@ -159,14 +163,14 @@ fn spawn_ptr_workers(
         let work = Arc::clone(&shared_rx);
         let ctx = Arc::clone(lookup_ctx);
         let task_tx = tx.clone();
-        let worker_interrupted = Arc::clone(interrupted);
+        let worker_interrupted = interrupted.clone();
 
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut batch = Vec::with_capacity(WORKER_BATCH_SIZE);
             while recv_batch(&work, &mut batch, WORKER_BATCH_SIZE).await {
                 batch.reverse();
                 while let Some(ip) = batch.pop() {
-                    if worker_interrupted.load(Ordering::SeqCst) {
+                    if worker_interrupted.is_interrupted() {
                         return;
                     }
                     let ptr_name = match ip {
@@ -185,7 +189,7 @@ fn spawn_ptr_workers(
     }
     drop(tx);
 
-    rx
+    (rx, tasks)
 }
 
 async fn collect_ptr_results(
@@ -193,7 +197,7 @@ async fn collect_ptr_results(
     cmd_args: &CommandArgs,
     total_ips: u64,
     progress_bar: Option<&ProgressBar>,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptHandle,
 ) -> PtrCollectionState {
     let mut state = PtrCollectionState {
         found_count: 0,
@@ -207,15 +211,23 @@ async fn collect_ptr_results(
     };
     let mut last_pb_update = Instant::now();
     let mut unrendered_count: u64 = 0;
+    let mut cancel = interrupted.clone();
 
-    while let Some((ip, result, elapsed)) = rx.recv().await {
-        if interrupted.load(Ordering::SeqCst) {
-            if !cmd_args.quiet {
-                logger::clear_line();
-                log_warn!("Interrupted by user");
+    loop {
+        let (ip, result, elapsed) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                if !cmd_args.quiet {
+                    logger::clear_line();
+                    log_warn!("Interrupted by user");
+                }
+                break;
             }
-            break;
-        }
+            item = rx.recv() => match item {
+                Some(v) => v,
+                None => break,
+            }
+        };
 
         handle_ptr_outcome(ip, result, elapsed, cmd_args, &mut state);
         unrendered_count += 1;

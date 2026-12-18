@@ -4,17 +4,17 @@ use std::{
     fmt::Write as _,
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use colored::Colorize;
 use indicatif::ProgressBar;
-use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinSet,
+};
 
 use crate::{
     dns::{
@@ -25,7 +25,7 @@ use crate::{
     },
     io::{
         cli::{self, CommandArgs},
-        interrupt,
+        interrupt::{self, InterruptHandle},
         json::RecceOutput,
         logger,
         validation::is_valid_domain_label,
@@ -53,7 +53,7 @@ struct TldContext {
 pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]) -> Result<()> {
     anyhow::ensure!(!dns_resolver_list.is_empty(), "No DNS resolvers available");
 
-    let interrupted = interrupt::initialize_interrupt_handler()?;
+    let interrupted = interrupt::initialize_interrupt_handler();
     let tld_list_vec = get_tld_list(cmd_args, &interrupted).await?;
     let target_base_domain = strip_tld(&cmd_args.target, &tld_list_vec);
 
@@ -102,7 +102,8 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
     );
 
     let slot_limit = num_threads.saturating_mul(32).clamp(1, 4096);
-    let rx = spawn_tld_workers(tld_list_vec, &shared_context, slot_limit, &interrupted);
+    let (rx, mut workers) =
+        spawn_tld_workers(tld_list_vec, &shared_context, slot_limit, &interrupted);
 
     let found_count = collect_tld_results(
         rx,
@@ -113,6 +114,9 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
         &mut results_output,
     )
     .await;
+
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
 
     if let Some(pb) = progress_bar {
         pb.finish_and_clear();
@@ -171,13 +175,14 @@ fn spawn_tld_workers(
     tld_list: Vec<String>,
     shared_context: &Arc<TldContext>,
     slot_limit: usize,
-    interrupted: &Arc<AtomicBool>,
-) -> mpsc::Receiver<TldResult> {
+    interrupted: &InterruptHandle,
+) -> (mpsc::Receiver<TldResult>, JoinSet<()>) {
     const WORKER_BATCH_SIZE: usize = 8;
 
+    let mut tasks = JoinSet::new();
     if tld_list.is_empty() {
         let (_tx, rx) = mpsc::channel(1);
-        return rx;
+        return (rx, tasks);
     }
 
     let pool_cap = shared_context.lookup.resolver_pool_capacity();
@@ -187,10 +192,10 @@ fn spawn_tld_workers(
     let work_cap = worker_count.saturating_mul(2).clamp(16, 1024);
     let (work_tx, work_rx) = mpsc::channel(work_cap);
 
-    let feeder_interrupted = Arc::clone(interrupted);
-    tokio::spawn(async move {
+    let feeder_interrupted = interrupted.clone();
+    tasks.spawn(async move {
         for tld in tld_list {
-            if feeder_interrupted.load(Ordering::SeqCst) || work_tx.send(tld).await.is_err() {
+            if feeder_interrupted.is_interrupted() || work_tx.send(tld).await.is_err() {
                 break;
             }
         }
@@ -201,16 +206,16 @@ fn spawn_tld_workers(
         let work = Arc::clone(&shared_rx);
         let ctx = Arc::clone(shared_context);
         let task_tx = tx.clone();
-        let worker_interrupted = Arc::clone(interrupted);
+        let worker_interrupted = interrupted.clone();
 
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut fqdn_buf = String::with_capacity(ctx.base_domain.len() + 32);
             let mut batch = Vec::with_capacity(WORKER_BATCH_SIZE);
 
             while recv_batch(&work, &mut batch, WORKER_BATCH_SIZE).await {
                 batch.reverse();
                 while let Some(tld) = batch.pop() {
-                    if worker_interrupted.load(Ordering::SeqCst) {
+                    if worker_interrupted.is_interrupted() {
                         return;
                     }
                     let outcome = resolve_tld(ctx.as_ref(), &tld, &mut fqdn_buf).await;
@@ -223,7 +228,7 @@ fn spawn_tld_workers(
     }
     drop(tx);
 
-    rx
+    (rx, tasks)
 }
 
 async fn collect_tld_results(
@@ -231,7 +236,7 @@ async fn collect_tld_results(
     cmd_args: &CommandArgs,
     total_tlds: u64,
     progress_bar: Option<&ProgressBar>,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptHandle,
     results_output: &mut Option<RecceOutput>,
 ) -> usize {
     let mut found_count = 0usize;
@@ -239,15 +244,23 @@ async fn collect_tld_results(
     let mut processed: u64 = 0;
     let mut unrendered_count: u64 = 0;
     let mut last_pb_update = Instant::now();
+    let mut cancel = interrupted.clone();
 
-    while let Some(received) = rx.recv().await {
-        if interrupted.load(Ordering::SeqCst) {
-            if !cmd_args.quiet {
-                logger::clear_line();
-                log_warn!("Interrupted by user".to_string(), true);
+    loop {
+        let received = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                if !cmd_args.quiet {
+                    logger::clear_line();
+                    log_warn!("Interrupted by user".to_string(), true);
+                }
+                break;
             }
-            break;
-        }
+            item = rx.recv() => match item {
+                Some(v) => v,
+                None => break,
+            }
+        };
 
         match received {
             Ok((fqdn, resolver, results)) => {
@@ -370,7 +383,7 @@ fn filter_custom_tld_lines(raw_lines: Vec<String>) -> Vec<String> {
 
 async fn get_tld_list(
     cmd_args: &CommandArgs,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptHandle,
 ) -> Result<Vec<String>> {
     if let Some(wordlist_path) = &cmd_args.wordlist {
         let path = PathBuf::from(wordlist_path);
@@ -394,15 +407,9 @@ async fn get_tld_list(
     }
 }
 
-async fn wait_for_interrupt(interrupted: &Arc<AtomicBool>) {
-    while !interrupted.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 async fn retrieve_iana_tld_list(
     cmd_args: &CommandArgs,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptHandle,
 ) -> Result<Vec<String>> {
     let spinner = (!cmd_args.quiet).then(|| {
         let s = cli::setup_basic_spinner();
@@ -410,13 +417,14 @@ async fn retrieve_iana_tld_list(
         s
     });
 
+    let mut cancel = interrupted.clone();
     let max_attempts = 3;
     let tld_list = {
         let mut attempt = 1;
         loop {
             let fetch_result = tokio::select! {
                 biased;
-                () = wait_for_interrupt(interrupted) => {
+                () = cancel.cancelled() => {
                     if let Some(s) = &spinner {
                         s.finish_and_clear();
                     }
@@ -437,7 +445,7 @@ async fn retrieve_iana_tld_list(
                     }
                     tokio::select! {
                         biased;
-                        () = wait_for_interrupt(interrupted) => {
+                        () = cancel.cancelled() => {
                             if let Some(s) = &spinner {
                                 s.finish_and_clear();
                             }
@@ -698,7 +706,7 @@ mod tests {
             "out.json",
         ])
         .unwrap();
-        let interrupted = Arc::new(AtomicBool::new(false));
+        let (_tx, interrupted) = InterruptHandle::triggered(false);
         let tlds = get_tld_list(&args, &interrupted).await.unwrap();
         assert_eq!(tlds, vec!["com", "co.uk", "net"]);
     }
