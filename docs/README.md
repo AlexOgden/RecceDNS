@@ -5,7 +5,7 @@
 	<a title="Build Status" target="_blank" href="https://github.com/AlexOgden/RecceDNS/actions/workflows/cargo_test.yml"><img src="https://img.shields.io/github/actions/workflow/status/AlexOgden/RecceDNS/cargo_test.yml?style=flat-square&label=build"></a>
 	<a title="Latest Release" target="_blank" href="https://github.com/AlexOgden/RecceDNS/releases/latest"><img src="https://img.shields.io/github/v/release/AlexOgden/RecceDNS?style=flat-square&color=aqua"></a>
 	<a title="License" target="_blank" href="https://github.com/AlexOgden/RecceDNS/blob/master/LICENSE"><img src="https://img.shields.io/github/license/AlexOgden/RecceDNS?style=flat-square&color=blue"></a>
-	<a title="Rust" target="_blank" href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.92%2B-orange?style=flat-square&logo=rust"></a>
+	<a title="Rust" target="_blank" href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.98%2B-orange?style=flat-square&logo=rust"></a>
 	<a title="Platform" target="_blank" href="https://github.com/AlexOgden/RecceDNS/releases"><img src="https://img.shields.io/badge/platform-windows%20%7C%20macos%20%7C%20linux-lightgrey?style=flat-square"></a>
 </p>
 <p align="center">
