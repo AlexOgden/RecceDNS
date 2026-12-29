@@ -3,18 +3,17 @@ use std::{
     collections::HashSet,
     fmt::Write as _,
     net::SocketAddr,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::Colorize;
 use indicatif::ProgressBar;
-use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinSet,
+};
 
 use crate::{
     dns::{
@@ -25,13 +24,16 @@ use crate::{
     },
     io::{
         cli::{self, CommandArgs},
-        interrupt,
+        interrupt::{self, InterruptHandle},
         json::RecceOutput,
-        logger, wordlist,
+        logger,
+        validation::is_valid_domain_label,
+        wordlist,
     },
     log_error, log_info, log_success, log_warn,
     modes::shared_state::{
         LookupContext, QueryPlan, print_query_error, print_query_result, recv_batch,
+        resolve_effective_query_types,
     },
     network::http,
 };
@@ -41,21 +43,15 @@ const DEFAULT_QUERY_TYPES: &[QueryType] = &[QueryType::A, QueryType::AAAA];
 
 type TldResult = Result<(String, SocketAddr, Vec<ResourceRecord>), (String, SocketAddr, DnsError)>;
 
-#[derive(Clone)]
 struct TldContext {
     lookup: LookupContext,
     base_domain: String,
 }
 
-const fn resolve_effective_query_types(configured: &[QueryType]) -> &[QueryType] {
-    match configured {
-        [] | [QueryType::ANY] => DEFAULT_QUERY_TYPES,
-        qt => qt,
-    }
-}
-
 pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]) -> Result<()> {
-    let interrupted = interrupt::initialize_interrupt_handler()?;
+    anyhow::ensure!(!dns_resolver_list.is_empty(), "No DNS resolvers available");
+
+    let interrupted = interrupt::initialize_interrupt_handler();
     let tld_list_vec = get_tld_list(cmd_args, &interrupted).await?;
     let target_base_domain = strip_tld(&cmd_args.target, &tld_list_vec);
 
@@ -94,27 +90,32 @@ pub async fn expand_tlds(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr
 
     let start_time = Instant::now();
     let pool = AsyncResolver::new(None).await?;
-    let query_types = resolve_effective_query_types(&cmd_args.query_types);
+    let query_types = resolve_effective_query_types(&cmd_args.query_types, DEFAULT_QUERY_TYPES);
     let shared_context = build_tld_context(
         &pool,
         cmd_args,
         dns_resolver_list,
-        query_types,
+        &query_types,
         target_base_domain.clone(),
     );
 
     let slot_limit = num_threads.saturating_mul(32).clamp(1, 4096);
-    let rx = spawn_tld_workers(tld_list_vec, &shared_context, slot_limit, &interrupted);
+    let (rx, mut workers) =
+        spawn_tld_workers(tld_list_vec, &shared_context, slot_limit, &interrupted);
 
     let found_count = collect_tld_results(
         rx,
         cmd_args,
+        &target_base_domain,
         total_tlds,
         progress_bar.as_ref(),
         &interrupted,
         &mut results_output,
     )
     .await;
+
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
 
     if let Some(pb) = progress_bar {
         pb.finish_and_clear();
@@ -151,12 +152,12 @@ fn build_tld_context(
     let resolver_pool = Arc::new(ResolverPool::for_transport(
         dns_resolver_list.to_vec(),
         cmd_args.use_random,
-        &cmd_args.transport_protocol,
+        cmd_args.transport_protocol,
     ));
     let lookup = LookupContext::new(
         pool.clone(),
         resolver_pool,
-        cmd_args.transport_protocol.clone(),
+        cmd_args.transport_protocol,
         cmd_args.delay.clone(),
         QueryPlan::new(query_types),
         !cmd_args.no_recursion,
@@ -173,13 +174,14 @@ fn spawn_tld_workers(
     tld_list: Vec<String>,
     shared_context: &Arc<TldContext>,
     slot_limit: usize,
-    interrupted: &Arc<AtomicBool>,
-) -> mpsc::Receiver<TldResult> {
+    interrupted: &InterruptHandle,
+) -> (mpsc::Receiver<TldResult>, JoinSet<()>) {
     const WORKER_BATCH_SIZE: usize = 8;
 
+    let mut tasks = JoinSet::new();
     if tld_list.is_empty() {
         let (_tx, rx) = mpsc::channel(1);
-        return rx;
+        return (rx, tasks);
     }
 
     let pool_cap = shared_context.lookup.resolver_pool_capacity();
@@ -189,10 +191,10 @@ fn spawn_tld_workers(
     let work_cap = worker_count.saturating_mul(2).clamp(16, 1024);
     let (work_tx, work_rx) = mpsc::channel(work_cap);
 
-    let feeder_interrupted = Arc::clone(interrupted);
-    tokio::spawn(async move {
+    let feeder_interrupted = interrupted.clone();
+    tasks.spawn(async move {
         for tld in tld_list {
-            if feeder_interrupted.load(Ordering::SeqCst) || work_tx.send(tld).await.is_err() {
+            if feeder_interrupted.is_interrupted() || work_tx.send(tld).await.is_err() {
                 break;
             }
         }
@@ -203,19 +205,19 @@ fn spawn_tld_workers(
         let work = Arc::clone(&shared_rx);
         let ctx = Arc::clone(shared_context);
         let task_tx = tx.clone();
-        let worker_interrupted = Arc::clone(interrupted);
+        let worker_interrupted = interrupted.clone();
 
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut fqdn_buf = String::with_capacity(ctx.base_domain.len() + 32);
             let mut batch = Vec::with_capacity(WORKER_BATCH_SIZE);
 
             while recv_batch(&work, &mut batch, WORKER_BATCH_SIZE).await {
                 batch.reverse();
                 while let Some(tld) = batch.pop() {
-                    if worker_interrupted.load(Ordering::SeqCst) {
+                    if worker_interrupted.is_interrupted() {
                         return;
                     }
-                    let outcome = resolve_tld(ctx.as_ref(), &tld, &mut fqdn_buf).await;
+                    let outcome = resolve_tld(ctx.as_ref(), tld, &mut fqdn_buf).await;
                     if task_tx.send(outcome).await.is_err() {
                         return;
                     }
@@ -225,15 +227,24 @@ fn spawn_tld_workers(
     }
     drop(tx);
 
-    rx
+    (rx, tasks)
+}
+
+fn format_tld_fqdn(base_domain: &str, tld: String) -> String {
+    if base_domain.is_empty() {
+        tld
+    } else {
+        format!("{base_domain}.{tld}")
+    }
 }
 
 async fn collect_tld_results(
     mut rx: mpsc::Receiver<TldResult>,
     cmd_args: &CommandArgs,
+    base_domain: &str,
     total_tlds: u64,
     progress_bar: Option<&ProgressBar>,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptHandle,
     results_output: &mut Option<RecceOutput>,
 ) -> usize {
     let mut found_count = 0usize;
@@ -241,33 +252,46 @@ async fn collect_tld_results(
     let mut processed: u64 = 0;
     let mut unrendered_count: u64 = 0;
     let mut last_pb_update = Instant::now();
+    let mut cancel = interrupted.clone();
 
-    while let Some(received) = rx.recv().await {
-        if interrupted.load(Ordering::SeqCst) {
-            if !cmd_args.quiet {
-                logger::clear_line();
-                log_warn!("Interrupted by user".to_string(), true);
+    loop {
+        let received = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                if !cmd_args.quiet {
+                    logger::clear_line();
+                    log_warn!("Interrupted by user".to_string(), true);
+                }
+                break;
             }
-            break;
-        }
+            item = rx.recv() => match item {
+                Some(v) => v,
+                None => break,
+            }
+        };
 
         match received {
-            Ok((fqdn, resolver, results)) => {
+            Ok((tld, resolver, results)) => {
                 found_count += 1;
+                let fqdn = format_tld_fqdn(base_domain, tld);
                 print_query_result(cmd_args, &fqdn, None, resolver, Some(&results));
 
                 if let Some(output) = results_output.as_mut() {
                     output.add_result(fqdn, results);
                 }
             }
-            Err((fqdn, resolver, error)) => {
-                if !matches!(
+            Err((tld, resolver, error)) => {
+                let is_miss = matches!(
                     error,
                     DnsError::NoRecordsFound | DnsError::NonExistentDomain
-                ) {
+                );
+                if !is_miss {
                     error_count += 1;
                 }
-                print_query_error(cmd_args, &fqdn, None, resolver, &error, false);
+                if !cmd_args.quiet && !cmd_args.no_print_errors && (cmd_args.verbose || !is_miss) {
+                    let fqdn = format_tld_fqdn(base_domain, tld);
+                    print_query_error(cmd_args, &fqdn, None, resolver, &error, false);
+                }
             }
         }
 
@@ -306,17 +330,17 @@ async fn collect_tld_results(
     found_count
 }
 
-async fn resolve_tld(ctx: &TldContext, tld: &str, fqdn_buf: &mut String) -> TldResult {
+async fn resolve_tld(ctx: &TldContext, tld: String, fqdn_buf: &mut String) -> TldResult {
     fqdn_buf.clear();
     if ctx.base_domain.is_empty() {
-        fqdn_buf.push_str(tld);
+        fqdn_buf.push_str(&tld);
     } else {
         let _ = write!(fqdn_buf, "{}.{tld}", ctx.base_domain);
     }
 
     match ctx.lookup.execute_plan(fqdn_buf, None).await {
-        Ok((resolver, records)) => Ok((fqdn_buf.clone(), resolver, records)),
-        Err(failure) => Err((fqdn_buf.clone(), failure.resolver, failure.error)),
+        Ok((resolver, records)) => Ok((tld, resolver, records)),
+        Err(failure) => Err((tld, failure.resolver, failure.error)),
     }
 }
 
@@ -324,8 +348,8 @@ fn strip_tld<T: AsRef<str>>(domain: &str, tld_list: impl IntoIterator<Item = T>)
     let normalized = domain.trim().trim_end_matches('.').replace(',', ".");
     let mut tlds: Vec<T> = tld_list.into_iter().collect();
 
-    // Sort so that longer TLDs (e.g. "co.uk") come before shorter ones (e.g. "uk")
-    tlds.sort_by_key(|t| Reverse(t.as_ref().len()));
+    // Sort by normalized TLD length so "co.uk" always precedes "  .uk  ".
+    tlds.sort_by_key(|t| Reverse(t.as_ref().trim().trim_start_matches('.').len()));
 
     for candidate in &tlds {
         let candidate = candidate.as_ref().trim().trim_start_matches('.');
@@ -358,8 +382,12 @@ fn filter_custom_tld_lines(raw_lines: Vec<String>) -> Vec<String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let tld = trimmed.trim_start_matches('.').to_ascii_lowercase();
-        if !tld.is_empty() && seen.insert(tld.clone()) {
+        let tld = trimmed
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !tld.is_empty() && tld.split('.').all(is_valid_domain_label) && seen.insert(tld.clone())
+        {
             cleaned.push(tld);
         }
     }
@@ -368,11 +396,11 @@ fn filter_custom_tld_lines(raw_lines: Vec<String>) -> Vec<String> {
 
 async fn get_tld_list(
     cmd_args: &CommandArgs,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptHandle,
 ) -> Result<Vec<String>> {
     if let Some(wordlist_path) = &cmd_args.wordlist {
-        let path = PathBuf::from(wordlist_path);
-        let raw_lines = tokio::task::spawn_blocking(move || wordlist::read_subdomain_list(&path))
+        let path = wordlist_path.clone();
+        let raw_lines = tokio::task::spawn_blocking(move || wordlist::read_raw_lines(&path))
             .await
             .map_err(|e| anyhow::anyhow!("Failed to read TLD wordlist task: {e}"))??;
         let tld_list = filter_custom_tld_lines(raw_lines);
@@ -392,15 +420,9 @@ async fn get_tld_list(
     }
 }
 
-async fn wait_for_interrupt(interrupted: &Arc<AtomicBool>) {
-    while !interrupted.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 async fn retrieve_iana_tld_list(
     cmd_args: &CommandArgs,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptHandle,
 ) -> Result<Vec<String>> {
     let spinner = (!cmd_args.quiet).then(|| {
         let s = cli::setup_basic_spinner();
@@ -408,13 +430,14 @@ async fn retrieve_iana_tld_list(
         s
     });
 
+    let mut cancel = interrupted.clone();
     let max_attempts = 3;
     let tld_list = {
         let mut attempt = 1;
         loop {
             let fetch_result = tokio::select! {
                 biased;
-                () = wait_for_interrupt(interrupted) => {
+                () = cancel.cancelled() => {
                     if let Some(s) = &spinner {
                         s.finish_and_clear();
                     }
@@ -435,7 +458,7 @@ async fn retrieve_iana_tld_list(
                     }
                     tokio::select! {
                         biased;
-                        () = wait_for_interrupt(interrupted) => {
+                        () = cancel.cancelled() => {
                             if let Some(s) = &spinner {
                                 s.finish_and_clear();
                             }
@@ -463,10 +486,9 @@ async fn retrieve_iana_tld_list(
 async fn fetch_and_filter_tld_list() -> Result<Vec<String>> {
     let body_bytes = http::get_bytes(IANA_TLD_URL)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to fetch TLD list: {e}"))?;
+        .context("Failed to fetch TLD list")?;
 
-    let body = std::str::from_utf8(&body_bytes)
-        .map_err(|e| anyhow::anyhow!("TLD response was not valid UTF-8: {e}"))?;
+    let body = std::str::from_utf8(&body_bytes).context("TLD response was not valid UTF-8")?;
 
     let tld_list = body
         .lines()
@@ -485,6 +507,7 @@ mod tests {
     use crate::io::packet_buffer::PacketBuffer;
     use clap::Parser;
     use std::net::Ipv4Addr;
+    use std::path::PathBuf;
 
     struct FileCleanup(PathBuf);
     impl Drop for FileCleanup {
@@ -499,17 +522,20 @@ mod tests {
 
     #[test]
     fn test_resolve_effective_query_types_replaces_any_and_empty() {
-        assert_eq!(resolve_effective_query_types(&[]), DEFAULT_QUERY_TYPES);
         assert_eq!(
-            resolve_effective_query_types(&[QueryType::ANY]),
+            resolve_effective_query_types(&[], DEFAULT_QUERY_TYPES),
             DEFAULT_QUERY_TYPES
         );
         assert_eq!(
-            resolve_effective_query_types(&[QueryType::A]),
+            resolve_effective_query_types(&[QueryType::ANY], DEFAULT_QUERY_TYPES),
+            DEFAULT_QUERY_TYPES
+        );
+        assert_eq!(
+            resolve_effective_query_types(&[QueryType::A], DEFAULT_QUERY_TYPES),
             &[QueryType::A]
         );
         assert_eq!(
-            resolve_effective_query_types(&[QueryType::MX, QueryType::TXT]),
+            resolve_effective_query_types(&[QueryType::MX, QueryType::TXT], DEFAULT_QUERY_TYPES),
             &[QueryType::MX, QueryType::TXT]
         );
     }
@@ -666,5 +692,44 @@ mod tests {
         let json = std::fs::read_to_string(&json_path).unwrap();
         assert!(json.contains("\"domain\": \"example.com\""));
         assert!(!json.contains("\"domain\": \"example.org\""));
+    }
+
+    #[tokio::test]
+    async fn test_get_tld_list_preserves_leading_dots_and_strip_tld_trims_before_sort() {
+        assert_eq!(strip_tld("example.co.uk", ["  .uk  ", "co.uk"]), "example");
+
+        let tld_path =
+            std::env::temp_dir().join(format!("reccedns_dot_tlds_{}.txt", rand::random::<u64>()));
+        std::fs::write(
+            &tld_path,
+            "# comment\n.com\n.co.uk\n  .NET  \ninvalid..tld\n\n",
+        )
+        .unwrap();
+        let _clean_tld = FileCleanup(tld_path.clone());
+
+        let args = CommandArgs::try_parse_from([
+            "reccedns",
+            "-m",
+            "t",
+            "-t",
+            "example.com",
+            "-w",
+            tld_path.to_str().unwrap(),
+            "--quiet",
+            "--json",
+            "out.json",
+        ])
+        .unwrap();
+        let (_tx, interrupted) = InterruptHandle::triggered(false);
+        let tlds = get_tld_list(&args, &interrupted).await.unwrap();
+        assert_eq!(tlds, vec!["com", "co.uk", "net"]);
+    }
+
+    #[tokio::test]
+    async fn test_expand_tlds_rejects_empty_resolvers() {
+        let args =
+            CommandArgs::try_parse_from(["reccedns", "-m", "t", "-t", "example.com"]).unwrap();
+        let err = expand_tlds(&args, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("No DNS resolvers available"));
     }
 }

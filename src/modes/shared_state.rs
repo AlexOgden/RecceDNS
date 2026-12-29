@@ -25,11 +25,38 @@ use crate::{
     timing::delay,
 };
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptClassification {
+    HealthyNegative,
+    ResolverFailure,
+    NonResolverError,
+}
+
+const fn classify_dns_error(error: &DnsError) -> AttemptClassification {
+    match error {
+        DnsError::NoRecordsFound | DnsError::NonExistentDomain => {
+            AttemptClassification::HealthyNegative
+        }
+        DnsError::Network { .. }
+        | DnsError::Timeout(_)
+        | DnsError::Nameserver(_)
+        | DnsError::ProtocolData(_) => AttemptClassification::ResolverFailure,
+        DnsError::InvalidData(_) | DnsError::Internal(_) => AttemptClassification::NonResolverError,
+    }
+}
+
+#[must_use]
+pub const fn is_retryable_dns_error(error: &DnsError) -> bool {
+    matches!(
+        classify_dns_error(error),
+        AttemptClassification::ResolverFailure
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryPlan {
-    pub primary: QueryType,
-    pub follow_ups: Vec<QueryType>,
-    pub gate_followups_on_primary_hit: bool,
+    primary: QueryType,
+    follow_ups: Vec<QueryType>,
 }
 
 #[derive(Clone)]
@@ -50,6 +77,30 @@ pub struct QueryFailure {
     pub error: DnsError,
 }
 
+#[must_use]
+pub fn resolve_effective_query_types(
+    configured: &[QueryType],
+    defaults: &[QueryType],
+) -> Vec<QueryType> {
+    if configured.is_empty() {
+        return defaults.to_vec();
+    }
+
+    let mut effective = Vec::with_capacity(configured.len().max(defaults.len()));
+    for &qt in configured {
+        if qt == QueryType::ANY {
+            for &default_qt in defaults {
+                if !effective.contains(&default_qt) {
+                    effective.push(default_qt);
+                }
+            }
+        } else if !effective.contains(&qt) {
+            effective.push(qt);
+        }
+    }
+    effective
+}
+
 impl QueryPlan {
     #[must_use]
     pub fn new(query_types: &[QueryType]) -> Self {
@@ -64,7 +115,6 @@ impl QueryPlan {
             return Self {
                 primary: QueryType::A,
                 follow_ups: Vec::new(),
-                gate_followups_on_primary_hit: false,
             };
         }
 
@@ -73,11 +123,9 @@ impl QueryPlan {
                 let mut iter = unique.iter().copied();
                 let primary = iter.next().unwrap_or(QueryType::A);
                 let follow_ups: Vec<QueryType> = iter.collect();
-                let has_follow_ups = !follow_ups.is_empty();
                 Self {
                     primary,
                     follow_ups,
-                    gate_followups_on_primary_hit: has_follow_ups,
                 }
             },
             |pos| {
@@ -87,14 +135,27 @@ impl QueryPlan {
                         follow_ups.push(query_type);
                     }
                 }
-                let has_follow_ups = !follow_ups.is_empty();
                 Self {
                     primary: QueryType::A,
                     follow_ups,
-                    gate_followups_on_primary_hit: has_follow_ups,
                 }
             },
         )
+    }
+
+    #[must_use]
+    pub const fn primary(&self) -> QueryType {
+        self.primary
+    }
+
+    #[must_use]
+    pub fn follow_ups(&self) -> &[QueryType] {
+        &self.follow_ups
+    }
+
+    #[must_use]
+    pub const fn has_follow_ups(&self) -> bool {
+        !self.follow_ups.is_empty()
     }
 }
 
@@ -141,6 +202,20 @@ impl LookupContext {
     }
 
     #[must_use]
+    pub fn with_retry_pass(&self, delay: Option<delay::Delay>, max_retries: usize) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            resolver_pool: Arc::clone(&self.resolver_pool),
+            transport: self.transport,
+            delay,
+            query_plan: self.query_plan.clone(),
+            recursion: self.recursion,
+            query_counter: Arc::new(AtomicU64::new(0)),
+            max_retries,
+        }
+    }
+
+    #[must_use]
     pub fn total_queries(&self) -> u64 {
         self.query_counter.load(Ordering::Relaxed)
     }
@@ -167,28 +242,33 @@ impl LookupContext {
         let mut first_failure: Option<QueryFailure> = None;
         let mut success_resolver: Option<SocketAddr> = None;
 
-        match self.execute_query(fqdn, self.query_plan.primary).await {
+        match self.execute_query(fqdn, self.query_plan.primary()).await {
             Ok((resolver, packet)) => {
                 aggregated = packet.answers;
                 success_resolver = Some(resolver);
             }
             Err(failure) => {
                 let terminal = matches!(failure.error, DnsError::NonExistentDomain);
-                if self.query_plan.gate_followups_on_primary_hit && terminal {
+                if self.query_plan.has_follow_ups() && terminal {
                     return Err(failure);
                 }
                 first_failure = Some(failure);
             }
         }
 
-        for query_type in &self.query_plan.follow_ups {
-            match self.execute_query(fqdn, *query_type).await {
+        for &query_type in self.query_plan.follow_ups() {
+            match self.execute_query(fqdn, query_type).await {
                 Ok((resolver, packet)) => {
                     if success_resolver.is_none() {
                         success_resolver = Some(resolver);
                     }
                     for record in packet.answers {
-                        if !aggregated.contains(&record) {
+                        let duplicate = aggregated.iter().any(|existing| {
+                            existing.class == record.class
+                                && existing.data == record.data
+                                && existing.name.eq_ignore_ascii_case(&record.name)
+                        });
+                        if !duplicate {
                             aggregated.push(record);
                         }
                     }
@@ -270,24 +350,28 @@ impl LookupContext {
             return false;
         };
 
-        let is_resolver_failure = match error {
-            DnsError::Network(_) | DnsError::Timeout(_) => true,
-            DnsError::Nameserver(msg) => msg.contains("SERVFAIL") || msg.contains("REFUSED"),
-            _ => false,
-        };
-
-        if let Some(selected) = entry {
-            if is_resolver_failure {
-                self.resolver_pool.record_entry_failure(selected);
-            } else {
+        match classify_dns_error(error) {
+            AttemptClassification::HealthyNegative => {
                 // Valid DNS negative replies (NXDOMAIN / NoRecordsFound) prove resolver health and RTT.
-                selected.record_success(latency);
+                if let Some(selected) = entry {
+                    selected.record_success(latency);
+                }
+                if let Some(delay) = &self.delay {
+                    delay.report_query_result(true);
+                }
+                false
             }
+            AttemptClassification::ResolverFailure => {
+                if let Some(selected) = entry {
+                    self.resolver_pool.record_entry_failure(selected);
+                }
+                if let Some(delay) = &self.delay {
+                    delay.report_query_result(false);
+                }
+                true
+            }
+            AttemptClassification::NonResolverError => false,
         }
-        if let Some(delay) = &self.delay {
-            delay.report_query_result(!is_resolver_failure);
-        }
-        is_resolver_failure
     }
 
     async fn perform_query(
@@ -802,17 +886,17 @@ mod tests {
     #[test]
     fn test_query_plan_deduplicates_and_gates_without_a() {
         let dedup_plan = QueryPlan::new(&[QueryType::A, QueryType::A, QueryType::AAAA]);
-        assert_eq!(dedup_plan.primary, QueryType::A);
-        assert_eq!(dedup_plan.follow_ups, vec![QueryType::AAAA]);
-        assert!(dedup_plan.gate_followups_on_primary_hit);
+        assert_eq!(dedup_plan.primary(), QueryType::A);
+        assert_eq!(dedup_plan.follow_ups(), &[QueryType::AAAA]);
+        assert!(dedup_plan.has_follow_ups());
 
         let no_a_plan = QueryPlan::new(&[QueryType::AAAA, QueryType::TXT, QueryType::AAAA]);
-        assert_eq!(no_a_plan.primary, QueryType::AAAA);
-        assert_eq!(no_a_plan.follow_ups, vec![QueryType::TXT]);
-        assert!(no_a_plan.gate_followups_on_primary_hit);
+        assert_eq!(no_a_plan.primary(), QueryType::AAAA);
+        assert_eq!(no_a_plan.follow_ups(), &[QueryType::TXT]);
+        assert!(no_a_plan.has_follow_ups());
 
         let single_plan = QueryPlan::new(&[QueryType::A, QueryType::A]);
-        assert!(!single_plan.gate_followups_on_primary_hit);
+        assert!(!single_plan.has_follow_ups());
     }
 
     #[tokio::test]
@@ -918,5 +1002,159 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn test_resolve_effective_query_types_expands_any_and_deduplicates() {
+        let defaults = [QueryType::A, QueryType::AAAA];
+        assert_eq!(resolve_effective_query_types(&[], &defaults), defaults);
+        assert_eq!(
+            resolve_effective_query_types(&[QueryType::ANY], &defaults),
+            defaults
+        );
+        assert_eq!(
+            resolve_effective_query_types(
+                &[QueryType::MX, QueryType::ANY, QueryType::MX],
+                &defaults
+            ),
+            vec![QueryType::MX, QueryType::A, QueryType::AAAA]
+        );
+        assert_eq!(
+            resolve_effective_query_types(&[QueryType::A, QueryType::A, QueryType::TXT], &defaults),
+            vec![QueryType::A, QueryType::TXT]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_deduplicates_records_ignoring_ttl_and_case() {
+        use std::net::Ipv4Addr;
+        use tokio::net::UdpSocket;
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = socket.recv_from(&mut buf).await {
+                let Ok(mut req_pb) = PacketBuffer::from_slice(&buf[..len]) else {
+                    continue;
+                };
+                let Ok(req) = DnsPacket::from_buffer(&mut req_pb) else {
+                    continue;
+                };
+                let Some(q) = req.questions.first() else {
+                    continue;
+                };
+                let mut resp = DnsPacket::new();
+                resp.header.id = req.header.id;
+                resp.header.response = true;
+                resp.header.rescode = ResultCode::NOERROR;
+                resp.questions.push(q.clone());
+
+                let (name, ttl) = if q.qtype == QueryType::A {
+                    ("ALIAS.EXAMPLE.COM".to_string(), 300)
+                } else {
+                    ("alias.example.com".to_string(), 299)
+                };
+                resp.answers.push(ResourceRecord {
+                    name,
+                    class: 1,
+                    ttl,
+                    data: RData::CNAME("target.example.com".to_string()),
+                });
+                if q.qtype == QueryType::A {
+                    resp.answers.push(ResourceRecord {
+                        name: "target.example.com".to_string(),
+                        class: 1,
+                        ttl: 60,
+                        data: RData::A(Ipv4Addr::new(93, 184, 216, 34)),
+                    });
+                }
+
+                let mut pb = PacketBuffer::new();
+                if resp.write(&mut pb).is_ok() {
+                    let _ = socket.send_to(pb.get_buffer_to_pos(), src).await;
+                }
+            }
+        });
+
+        let resolver_pool = Arc::new(ResolverPool::new(vec![addr], false));
+        let pool = AsyncResolver::new(Some(1)).await.unwrap();
+        let ctx = LookupContext::new(
+            pool,
+            resolver_pool,
+            TransportProtocol::UDP,
+            None,
+            QueryPlan::new(&[QueryType::A, QueryType::AAAA]),
+            true,
+        );
+
+        let (_, records) = ctx.execute_plan("alias.example.com", None).await.unwrap();
+        server_task.abort();
+
+        let cname_count = records
+            .iter()
+            .filter(|r| matches!(r.data, RData::CNAME(_)))
+            .count();
+        assert_eq!(
+            cname_count, 1,
+            "CNAME with differing TTL/case was duplicated"
+        );
+        assert_eq!(records.len(), 2);
+    }
+
+    #[test]
+    fn test_classify_dns_error_never_rewards_protocol_or_rcodes() {
+        use crate::dns::protocol::{ProtocolError, ResultCode};
+
+        let addr: SocketAddr = "1.1.1.1:53".parse().unwrap();
+
+        assert_eq!(
+            classify_dns_error(&DnsError::NoRecordsFound),
+            AttemptClassification::HealthyNegative
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::NonExistentDomain),
+            AttemptClassification::HealthyNegative
+        );
+
+        for rcode in [
+            ResultCode::SERVFAIL,
+            ResultCode::REFUSED,
+            ResultCode::NOTIMP,
+        ] {
+            assert_eq!(
+                classify_dns_error(&DnsError::Nameserver(rcode)),
+                AttemptClassification::ResolverFailure
+            );
+        }
+        assert_eq!(
+            classify_dns_error(&DnsError::ProtocolData(ProtocolError::FormatError)),
+            AttemptClassification::ResolverFailure
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::ProtocolData(ProtocolError::NotAResponse)),
+            AttemptClassification::ResolverFailure
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::Timeout(addr)),
+            AttemptClassification::ResolverFailure
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::Network {
+                context: "send".to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"),
+            }),
+            AttemptClassification::ResolverFailure
+        );
+
+        assert_eq!(
+            classify_dns_error(&DnsError::InvalidData("id mismatch".to_string())),
+            AttemptClassification::NonResolverError
+        );
+        assert_eq!(
+            classify_dns_error(&DnsError::Internal("closed".to_string())),
+            AttemptClassification::NonResolverError
+        );
     }
 }

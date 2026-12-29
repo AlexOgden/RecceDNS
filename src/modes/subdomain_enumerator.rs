@@ -3,11 +3,8 @@ use std::{
     fmt::Write as _,
     io::{self, IsTerminal},
     net::SocketAddr,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -15,7 +12,10 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::ProgressBar;
 use rand::RngExt;
-use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::{JoinHandle, JoinSet},
+};
 
 use crate::{
     dns::{
@@ -26,21 +26,22 @@ use crate::{
     },
     io::{
         cli::{self, CommandArgs},
-        interrupt,
+        interrupt::{self, InterruptHandle},
         json::RecceOutput,
         logger, wordlist,
     },
     log_error, log_info, log_question, log_warn,
     modes::shared_state::{
-        LookupContext, QueryPlan, print_query_error, print_query_result, recv_batch,
+        LookupContext, QueryPlan, is_retryable_dns_error, print_query_error, print_query_result,
+        recv_batch, resolve_effective_query_types,
     },
+    network::types::TransportProtocol,
     timing::delay::Delay,
 };
 
 type SubdomainResult =
     Result<(String, SocketAddr, Vec<ResourceRecord>), (String, SocketAddr, DnsError)>;
 
-#[derive(Clone)]
 struct SubdomainContext {
     lookup: LookupContext,
     target: String,
@@ -50,20 +51,19 @@ struct SubdomainContext {
 const DEFAULT_QUERY_TYPES: &[QueryType] = &[QueryType::A, QueryType::AAAA];
 const MAX_MUTATION_ROUNDS: usize = 3;
 const MAX_MUTATIONS_PER_ROUND: usize = 50_000;
+const MAX_RETRY_QUEUE: usize = 50_000;
 const MAX_FQDN_LEN: usize = 253;
 
 pub async fn enumerate_subdomains(
     cmd_args: &CommandArgs,
     dns_resolver_list: &[SocketAddr],
 ) -> Result<()> {
-    let query_types: &[QueryType] = match cmd_args.query_types.as_slice() {
-        [] | [QueryType::ANY] => DEFAULT_QUERY_TYPES,
-        qt => qt,
-    };
+    let query_types = resolve_effective_query_types(&cmd_args.query_types, DEFAULT_QUERY_TYPES);
 
-    // Prompt for wildcards before overriding OS SIGINT so Ctrl+C aborts stdin cleanly.
-    let wildcard_records = handle_wildcard_prompt(cmd_args, dns_resolver_list, query_types).await?;
-    let interrupted = interrupt::initialize_interrupt_handler()?;
+    // Prompt for wildcards before installing Ctrl+C listener so stdin aborts cleanly.
+    let wildcard_records =
+        handle_wildcard_prompt(cmd_args, dns_resolver_list, &query_types).await?;
+    let interrupted = interrupt::initialize_interrupt_handler();
 
     let mut results_output = cmd_args
         .json
@@ -80,10 +80,10 @@ pub async fn enumerate_subdomains(
         .clamp(1, cli::MAX_THREADS);
 
     if !cmd_args.quiet {
-        log_startup_banners(query_types, num_threads);
+        log_startup_banners(&query_types, num_threads);
     }
 
-    let mut total_subdomains = count_wordlist_lines(wordlist_path.clone()).await;
+    let mut total_subdomains = count_wordlist_lines(cmd_args.quiet, wordlist_path).await;
     let progress_bar = (!cmd_args.quiet).then(|| cli::setup_progress_bar(total_subdomains));
 
     let start_time = Instant::now();
@@ -95,7 +95,7 @@ pub async fn enumerate_subdomains(
         &pool,
         cmd_args,
         dns_resolver_list,
-        query_types,
+        &query_types,
         wildcard_records,
     );
 
@@ -118,10 +118,11 @@ pub async fn enumerate_subdomains(
         processed_count: &mut processed_count,
         found_count: &mut found_count,
         failed_subdomains: &mut failed_subdomains,
+        retry_cap_warned: false,
         results_output: &mut results_output,
     };
 
-    let work_rx = spawn_wordlist_feeder(
+    let (work_rx, feeder_handle) = spawn_wordlist_feeder(
         wordlist_path,
         &cmd_args.target,
         slot_limit,
@@ -130,9 +131,10 @@ pub async fn enumerate_subdomains(
     )
     .await?;
     let discovered = run_worker_pool(work_rx, &config, &mut state).await;
+    let _ = feeder_handle.await;
 
     let mutations_generated = if let Some(mutator_ref) = &mutator {
-        run_mutation_phase(mutator_ref, discovered, &config, &mut state).await
+        run_mutation_phase(mutator_ref, discovered, &config, &mut state).await?
     } else {
         0
     };
@@ -140,11 +142,9 @@ pub async fn enumerate_subdomains(
     if let Some(pb) = &progress_bar {
         pb.finish_and_clear();
     }
-    pool.shutdown();
 
     let retry_queries = maybe_retry_failed_subdomains(
         cmd_args,
-        dns_resolver_list,
         shared_context.as_ref(),
         failed_subdomains,
         &interrupted,
@@ -152,6 +152,7 @@ pub async fn enumerate_subdomains(
         &mut results_output,
     )
     .await?;
+    pool.shutdown();
 
     if !cmd_args.quiet {
         let total_queries = shared_context.lookup.total_queries() + retry_queries;
@@ -191,20 +192,18 @@ fn log_startup_banners(query_types: &[QueryType], num_threads: usize) {
 
 async fn maybe_retry_failed_subdomains(
     cmd_args: &CommandArgs,
-    dns_resolver_list: &[SocketAddr],
     base_ctx: &SubdomainContext,
     failed_subdomains: Vec<String>,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptHandle,
     found_count: &mut usize,
     results_output: &mut Option<RecceOutput>,
 ) -> Result<u64> {
-    if failed_subdomains.is_empty() || cmd_args.no_retry || interrupted.load(Ordering::SeqCst) {
+    if failed_subdomains.is_empty() || cmd_args.no_retry || interrupted.is_interrupted() {
         return Ok(0);
     }
 
     let (success_retries, retry_query_count) = process_failed_subdomains(
         cmd_args,
-        dns_resolver_list,
         base_ctx,
         failed_subdomains,
         interrupted,
@@ -222,7 +221,7 @@ async fn build_mutator(
         let rules = cmd_args.mutate_rules.clone();
         let words = cmd_args.mutate_words.clone();
         let engine = tokio::task::spawn_blocking(move || {
-            crate::modes::mutator::MutationEngine::new(rules.as_ref(), words.as_ref())
+            crate::modes::mutator::MutationEngine::new(rules.as_deref(), words.as_deref())
         })
         .await
         .map_err(|e| anyhow!("Failed to load mutation engine task: {e}"))??;
@@ -245,12 +244,12 @@ fn build_subdomain_context(
     let resolver_pool = Arc::new(ResolverPool::for_transport(
         dns_resolver_list.to_vec(),
         cmd_args.use_random,
-        &cmd_args.transport_protocol,
+        cmd_args.transport_protocol,
     ));
     let lookup = LookupContext::new(
         pool.clone(),
         resolver_pool,
-        cmd_args.transport_protocol.clone(),
+        cmd_args.transport_protocol,
         cmd_args.delay.clone(),
         QueryPlan::new(query_types),
         !cmd_args.no_recursion,
@@ -264,31 +263,35 @@ fn build_subdomain_context(
     })
 }
 
-async fn count_wordlist_lines(path: String) -> u64 {
-    tokio::task::spawn_blocking(move || wordlist::count_lines(&path).unwrap_or(0))
+async fn count_wordlist_lines(quiet: bool, path: &Path) -> u64 {
+    if quiet {
+        return 0;
+    }
+    let path_owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || wordlist::count_lines(&path_owned).unwrap_or(0))
         .await
         .unwrap_or(0)
 }
 
 async fn spawn_wordlist_feeder(
-    wordlist_path: &str,
+    wordlist_path: &Path,
     target: &str,
     slot_limit: usize,
     quiet: bool,
-    interrupted: &Arc<AtomicBool>,
-) -> Result<mpsc::Receiver<String>> {
-    let path = PathBuf::from(wordlist_path);
+    interrupted: &InterruptHandle,
+) -> Result<(mpsc::Receiver<String>, JoinHandle<()>)> {
+    let path = wordlist_path.to_path_buf();
     let stream = tokio::task::spawn_blocking(move || wordlist::stream_subdomain_list(&path))
         .await
         .map_err(|e| anyhow!("Failed to open wordlist task: {e}"))??;
 
     let (work_tx, work_rx) = mpsc::channel(slot_limit);
-    let feeder_interrupted = Arc::clone(interrupted);
+    let feeder_interrupted = interrupted.clone();
     let target_len = target.len();
 
-    tokio::task::spawn_blocking(move || {
+    let handle = tokio::task::spawn_blocking(move || {
         for line_res in stream {
-            if feeder_interrupted.load(Ordering::SeqCst) {
+            if feeder_interrupted.is_interrupted() {
                 break;
             }
             let subdomain = match line_res {
@@ -313,7 +316,7 @@ async fn spawn_wordlist_feeder(
         }
     });
 
-    Ok(work_rx)
+    Ok((work_rx, handle))
 }
 
 fn is_valid_subdomain_candidate(subdomain: &str, target_len: usize) -> bool {
@@ -329,22 +332,32 @@ fn is_valid_subdomain_candidate(subdomain: &str, target_len: usize) -> bool {
 }
 
 async fn run_mutation_phase(
-    mutator: &crate::modes::mutator::MutationEngine,
+    mutator: &Arc<crate::modes::mutator::MutationEngine>,
     mut discovered: Vec<String>,
     config: &WorkerRunConfig<'_>,
     state: &mut WorkerRunState<'_>,
-) -> u64 {
+) -> Result<u64> {
     let mut mutations_generated = 0u64;
     let mut seen_mutations: HashSet<String> = discovered.iter().cloned().collect();
     let target_len = config.cmd_args.target.len();
 
     for _round in 0..MAX_MUTATION_ROUNDS {
-        if discovered.is_empty() || config.interrupted.load(Ordering::SeqCst) {
+        if discovered.is_empty() || config.interrupted.is_interrupted() {
             break;
         }
 
-        let mutations =
-            collect_mutation_candidates(mutator, &discovered, &mut seen_mutations, target_len);
+        let mutator_ref = Arc::clone(mutator);
+        let prev_discovered = std::mem::take(&mut discovered);
+        let (mutations, next_seen) = tokio::task::spawn_blocking(move || {
+            let mut seen = seen_mutations;
+            let generated =
+                collect_mutation_candidates(&mutator_ref, &prev_discovered, &mut seen, target_len);
+            (generated, seen)
+        })
+        .await
+        .map_err(|e| anyhow!("Mutation generation task failed: {e}"))?;
+        seen_mutations = next_seen;
+
         if mutations.is_empty() {
             break;
         }
@@ -357,22 +370,21 @@ async fn run_mutation_phase(
         }
 
         let (mut_work_tx, mut_work_rx) = mpsc::channel(config.slot_limit);
-        let mut_interrupted = Arc::clone(config.interrupted);
-        tokio::spawn(async move {
+        let mut_interrupted = config.interrupted.clone();
+        let feeder_handle = tokio::spawn(async move {
             for mutated in mutations {
-                if mut_interrupted.load(Ordering::SeqCst) {
-                    break;
-                }
-                if mut_work_tx.send(mutated).await.is_err() {
+                if mut_interrupted.is_interrupted() || mut_work_tx.send(mutated).await.is_err() {
                     break;
                 }
             }
         });
 
         discovered = run_worker_pool(mut_work_rx, config, state).await;
+        feeder_handle.abort();
+        let _ = feeder_handle.await;
     }
 
-    mutations_generated
+    Ok(mutations_generated)
 }
 
 fn collect_mutation_candidates(
@@ -383,17 +395,16 @@ fn collect_mutation_candidates(
 ) -> Vec<String> {
     let mut mutations = Vec::new();
     for sub in discovered {
-        for mutated in mutator.mutate(sub) {
-            if mutations.len() >= MAX_MUTATIONS_PER_ROUND {
-                return mutations;
-            }
-            if is_valid_subdomain_candidate(&mutated, target_len)
-                && !seen.contains(&mutated)
-                && seen.insert(mutated.clone())
-            {
-                mutations.push(mutated);
-            }
+        if mutations.len() >= MAX_MUTATIONS_PER_ROUND {
+            break;
         }
+        mutator.mutate_into(
+            sub,
+            seen,
+            &mut mutations,
+            MAX_MUTATIONS_PER_ROUND,
+            |candidate| is_valid_subdomain_candidate(candidate, target_len),
+        );
     }
     mutations
 }
@@ -437,7 +448,7 @@ struct WorkerRunConfig<'a> {
     slot_limit: usize,
     buffer_size: usize,
     cmd_args: &'a CommandArgs,
-    interrupted: &'a Arc<AtomicBool>,
+    interrupted: &'a InterruptHandle,
     progress_bar: Option<&'a ProgressBar>,
     collect_discovered: bool,
 }
@@ -447,6 +458,7 @@ struct WorkerRunState<'a> {
     processed_count: &'a mut u64,
     found_count: &'a mut usize,
     failed_subdomains: &'a mut Vec<String>,
+    retry_cap_warned: bool,
     results_output: &'a mut Option<RecceOutput>,
 }
 
@@ -457,36 +469,42 @@ async fn run_worker_pool(
 ) -> Vec<String> {
     const WORKER_BATCH_SIZE: usize = 8;
 
-    let Some(first_item) = work_rx.recv().await else {
-        return Vec::new();
-    };
-    if config.interrupted.load(Ordering::SeqCst) {
-        if !config.cmd_args.quiet {
-            logger::clear_line();
-            log_warn!("Interrupted by user");
+    let mut cancel = config.interrupted.clone();
+    let first_item = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            if !config.cmd_args.quiet {
+                logger::clear_line();
+                log_warn!("Interrupted by user");
+            }
+            return Vec::new();
         }
-        return Vec::new();
-    }
+        item = work_rx.recv() => match item {
+            Some(v) => v,
+            None => return Vec::new(),
+        }
+    };
 
-    let (result_tx, mut result_rx) = mpsc::channel(config.buffer_size);
+    let (result_tx, result_rx) = mpsc::channel(config.buffer_size);
     let pool_cap = config.shared_context.lookup.resolver_pool_capacity();
     let worker_count = config.slot_limit.min(pool_cap.max(1)).max(1);
     let shared_rx = Arc::new(Mutex::new(work_rx));
     let mut first_pending = Some(first_item);
+    let mut workers = JoinSet::new();
 
     for _ in 0..worker_count {
         let rx = Arc::clone(&shared_rx);
         let ctx = config.shared_context.clone();
         let task_tx = result_tx.clone();
-        let worker_interrupted = Arc::clone(config.interrupted);
+        let worker_interrupted = config.interrupted.clone();
         let initial = first_pending.take();
 
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let mut fqdn_buf = String::with_capacity(ctx.target.len() + 64);
             let mut batch = Vec::with_capacity(WORKER_BATCH_SIZE);
 
             if let Some(subdomain) = initial {
-                if worker_interrupted.load(Ordering::SeqCst) {
+                if worker_interrupted.is_interrupted() {
                     return;
                 }
                 let outcome = resolve_subdomain(ctx.as_ref(), subdomain, &mut fqdn_buf).await;
@@ -498,7 +516,7 @@ async fn run_worker_pool(
             while recv_batch(&rx, &mut batch, WORKER_BATCH_SIZE).await {
                 batch.reverse();
                 while let Some(subdomain) = batch.pop() {
-                    if worker_interrupted.load(Ordering::SeqCst) {
+                    if worker_interrupted.is_interrupted() {
                         return;
                     }
                     let outcome = resolve_subdomain(ctx.as_ref(), subdomain, &mut fqdn_buf).await;
@@ -511,26 +529,39 @@ async fn run_worker_pool(
     }
     drop(result_tx);
 
-    collect_worker_outcomes(&mut result_rx, config, state).await
+    let discovered = collect_worker_outcomes(result_rx, config, state).await;
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+    drop(shared_rx);
+
+    discovered
 }
 
 async fn collect_worker_outcomes(
-    result_rx: &mut mpsc::Receiver<SubdomainResult>,
+    mut result_rx: mpsc::Receiver<SubdomainResult>,
     config: &WorkerRunConfig<'_>,
     state: &mut WorkerRunState<'_>,
 ) -> Vec<String> {
     let mut discovered = Vec::new();
     let mut last_pb_update = Instant::now();
     let mut unrendered_count: u64 = 0;
+    let mut cancel = config.interrupted.clone();
 
-    while let Some(received) = result_rx.recv().await {
-        if config.interrupted.load(Ordering::SeqCst) {
-            if !config.cmd_args.quiet {
-                logger::clear_line();
-                log_warn!("Interrupted by user");
+    loop {
+        let received = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                if !config.cmd_args.quiet {
+                    logger::clear_line();
+                    log_warn!("Interrupted by user");
+                }
+                break;
             }
-            break;
-        }
+            item = result_rx.recv() => match item {
+                Some(v) => v,
+                None => break,
+            }
+        };
 
         match received {
             Ok((subdomain, resolver, results)) => {
@@ -560,13 +591,17 @@ async fn collect_worker_outcomes(
                     &error,
                     false,
                 );
-                if !config.cmd_args.no_retry
-                    && !matches!(
-                        error,
-                        DnsError::NoRecordsFound | DnsError::NonExistentDomain
-                    )
-                {
-                    state.failed_subdomains.push(subdomain);
+                if !config.cmd_args.no_retry && is_retryable_dns_error(&error) {
+                    if state.failed_subdomains.len() < MAX_RETRY_QUEUE {
+                        state.failed_subdomains.push(subdomain);
+                    } else if !state.retry_cap_warned {
+                        state.retry_cap_warned = true;
+                        if !config.cmd_args.quiet {
+                            log_warn!(format!(
+                                "Retry queue reached limit of {MAX_RETRY_QUEUE} subdomains; additional failures skipped"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -627,13 +662,14 @@ fn spawn_retry_workers(
     failed_subdomains: Vec<String>,
     retry_context: &Arc<SubdomainContext>,
     retry_concurrency: usize,
-    interrupt: &Arc<AtomicBool>,
-) -> mpsc::Receiver<SubdomainResult> {
+    interrupt: &InterruptHandle,
+) -> (mpsc::Receiver<SubdomainResult>, JoinSet<()>) {
     const RETRY_BATCH_SIZE: usize = 4;
 
+    let mut tasks = JoinSet::new();
     if failed_subdomains.is_empty() {
         let (_tx, rx) = mpsc::channel(1);
-        return rx;
+        return (rx, tasks);
     }
 
     let worker_count = retry_concurrency.min(failed_subdomains.len().max(1)).max(1);
@@ -642,10 +678,10 @@ fn spawn_retry_workers(
     let work_cap = worker_count.saturating_mul(2).clamp(4, 128);
     let (work_tx, work_rx) = mpsc::channel(work_cap);
 
-    let feeder_interrupted = Arc::clone(interrupt);
-    tokio::spawn(async move {
+    let feeder_interrupted = interrupt.clone();
+    tasks.spawn(async move {
         for subdomain in failed_subdomains {
-            if feeder_interrupted.load(Ordering::SeqCst) || work_tx.send(subdomain).await.is_err() {
+            if feeder_interrupted.is_interrupted() || work_tx.send(subdomain).await.is_err() {
                 break;
             }
         }
@@ -656,16 +692,16 @@ fn spawn_retry_workers(
         let rx = Arc::clone(&shared_rx);
         let ctx = Arc::clone(retry_context);
         let task_tx = retry_tx.clone();
-        let worker_interrupted = Arc::clone(interrupt);
+        let worker_interrupted = interrupt.clone();
 
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut fqdn_buf = String::with_capacity(ctx.target.len() + 64);
             let mut batch = Vec::with_capacity(RETRY_BATCH_SIZE);
 
             while recv_batch(&rx, &mut batch, RETRY_BATCH_SIZE).await {
                 batch.reverse();
                 while let Some(subdomain) = batch.pop() {
-                    if worker_interrupted.load(Ordering::SeqCst) {
+                    if worker_interrupted.is_interrupted() {
                         return;
                     }
                     let outcome = resolve_subdomain(ctx.as_ref(), subdomain, &mut fqdn_buf).await;
@@ -678,15 +714,14 @@ fn spawn_retry_workers(
     }
     drop(retry_tx);
 
-    retry_rx
+    (retry_rx, tasks)
 }
 
 async fn process_failed_subdomains(
     cmd_args: &CommandArgs,
-    dns_resolvers: &[SocketAddr],
     base_ctx: &SubdomainContext,
     failed_subdomains: Vec<String>,
-    interrupt: &Arc<AtomicBool>,
+    interrupt: &InterruptHandle,
     results_output: &mut Option<RecceOutput>,
 ) -> Result<(usize, u64)> {
     if !cmd_args.quiet {
@@ -699,23 +734,8 @@ async fn process_failed_subdomains(
         );
     }
 
-    let retry_pool = AsyncResolver::new(None).await?;
     let retry_delay = Delay::adaptive(75, 750);
-    let retry_resolver_pool = Arc::new(ResolverPool::for_transport(
-        dns_resolvers.to_vec(),
-        cmd_args.use_random,
-        &cmd_args.transport_protocol,
-    ));
-
-    let retry_lookup = LookupContext::new(
-        retry_pool.clone(),
-        retry_resolver_pool,
-        cmd_args.transport_protocol.clone(),
-        Some(retry_delay),
-        base_ctx.lookup.query_plan.clone(),
-        !cmd_args.no_recursion,
-    )
-    .with_retries(0);
+    let retry_lookup = base_ctx.lookup.with_retry_pass(Some(retry_delay), 0);
     let retry_context = Arc::new(SubdomainContext {
         lookup: retry_lookup,
         target: base_ctx.target.clone(),
@@ -727,7 +747,7 @@ async fn process_failed_subdomains(
         .unwrap_or_else(|| crate::cpu::count().saturating_sub(1).max(1))
         .clamp(1, cli::MAX_THREADS);
     let retry_concurrency = num_threads.saturating_mul(4).clamp(4, 64);
-    let mut retry_rx = spawn_retry_workers(
+    let (mut retry_rx, mut workers) = spawn_retry_workers(
         failed_subdomains,
         &retry_context,
         retry_concurrency,
@@ -735,10 +755,22 @@ async fn process_failed_subdomains(
     );
 
     let mut found_count = 0;
-    while let Some(result) = retry_rx.recv().await {
-        if interrupt.load(Ordering::SeqCst) {
-            break;
-        }
+    let mut cancel = interrupt.clone();
+    loop {
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                if !cmd_args.quiet {
+                    logger::clear_line();
+                    log_warn!("Interrupted by user");
+                }
+                break;
+            }
+            item = retry_rx.recv() => match item {
+                Some(v) => v,
+                None => break,
+            }
+        };
 
         match result {
             Ok((name, resolver, results)) => {
@@ -767,8 +799,11 @@ async fn process_failed_subdomains(
         }
     }
 
+    drop(retry_rx);
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+
     let total_queries = retry_context.lookup.total_queries();
-    retry_pool.shutdown();
 
     Ok((found_count, total_queries))
 }
@@ -815,6 +850,33 @@ fn next_wildcard_fqdn(target: &str) -> String {
     format!("{random_subdomain}.{target}")
 }
 
+async fn probe_wildcard_attempt(
+    resolver_pool: &AsyncResolver,
+    dns_resolvers: &[SocketAddr],
+    fqdn: &str,
+    query_type: &QueryType,
+    transport_protocol: &TransportProtocol,
+    recursion: bool,
+) -> Option<Vec<RData>> {
+    for &resolver in dns_resolvers {
+        match resolver_pool
+            .resolve(resolver, fqdn, query_type, transport_protocol, recursion)
+            .await
+        {
+            Ok(response) if !response.answers.is_empty() => {
+                return Some(response.answers.into_iter().map(|a| a.data).collect());
+            }
+            Ok(_) | Err(DnsError::NoRecordsFound | DnsError::NonExistentDomain) => {
+                return None;
+            }
+            Err(_) => {
+                // Retry probe against next resolver on transport/timeout/RCODE failure.
+            }
+        }
+    }
+    None
+}
+
 async fn check_wildcard_domain(
     args: &CommandArgs,
     dns_resolvers: &[SocketAddr],
@@ -822,22 +884,9 @@ async fn check_wildcard_domain(
 ) -> Result<Option<HashSet<RData>>> {
     const ATTEMPTS: u8 = 3;
 
-    let resolver = *dns_resolvers
-        .first()
-        .ok_or_else(|| anyhow!("No DNS resolvers available"))?;
+    anyhow::ensure!(!dns_resolvers.is_empty(), "No DNS resolvers available");
     let resolver_pool = AsyncResolver::new(Some(1)).await?;
-
-    let effective_types: &[QueryType] = if query_types.is_empty() {
-        DEFAULT_QUERY_TYPES
-    } else {
-        query_types
-    };
-    let mut unique_types = Vec::with_capacity(effective_types.len());
-    for &qt in effective_types {
-        if !unique_types.contains(&qt) {
-            unique_types.push(qt);
-        }
-    }
+    let unique_types = resolve_effective_query_types(query_types, DEFAULT_QUERY_TYPES);
 
     let mut wildcard_detected = false;
     let mut collected_records = HashSet::new();
@@ -847,18 +896,18 @@ async fn check_wildcard_domain(
         let mut type_records = Vec::new();
         for _ in 0..ATTEMPTS {
             let fqdn = next_wildcard_fqdn(&args.target);
-            if let Ok(response) = resolver_pool
-                .resolve(
-                    resolver,
-                    &fqdn,
-                    &query_type,
-                    &args.transport_protocol,
-                    !args.no_recursion,
-                )
-                .await
+            if let Some(answers) = probe_wildcard_attempt(
+                &resolver_pool,
+                dns_resolvers,
+                &fqdn,
+                &query_type,
+                &args.transport_protocol,
+                !args.no_recursion,
+            )
+            .await
             {
                 hits_for_type += 1;
-                type_records.extend(response.answers.into_iter().map(|a| a.data));
+                type_records.extend(answers);
             }
         }
         if hits_for_type >= 2 {
@@ -884,6 +933,7 @@ mod tests {
     use clap::Parser;
     use std::io::Write;
     use std::net::Ipv4Addr;
+    use std::path::PathBuf;
 
     struct FileCleanup(PathBuf);
     impl Drop for FileCleanup {
@@ -1131,12 +1181,11 @@ mod tests {
         let pool = AsyncResolver::new(Some(1)).await.unwrap();
         let resolvers = [mock_addr];
         let base_ctx = build_subdomain_context(&pool, &cmd_args, &resolvers, &[QueryType::A], None);
-        let interrupted = Arc::new(AtomicBool::new(false));
+        let (_tx, interrupted) = InterruptHandle::triggered(false);
         let mut results_output = Some(RecceOutput::new("example.com".to_string()));
 
         let (found, _) = process_failed_subdomains(
             &cmd_args,
-            &resolvers,
             base_ctx.as_ref(),
             vec!["retry".to_string(), "missing".to_string()],
             &interrupted,
@@ -1183,15 +1232,15 @@ mod tests {
         let _clean_words = FileCleanup(words_path.clone());
         let _clean_rules = FileCleanup(rules_path.clone());
 
-        let rules_str = rules_path.to_string_lossy().into_owned();
-        let words_str = words_path.to_string_lossy().into_owned();
-        let mutator =
-            crate::modes::mutator::MutationEngine::new(Some(&rules_str), Some(&words_str)).unwrap();
+        let mutator = Arc::new(
+            crate::modes::mutator::MutationEngine::new(Some(&rules_path), Some(&words_path))
+                .unwrap(),
+        );
         let cmd_args = make_subdomain_args(&words_path, mock_addr, &["--no-retry"]);
         let pool = AsyncResolver::new(Some(1)).await.unwrap();
         let shared_context =
             build_subdomain_context(&pool, &cmd_args, &[mock_addr], &[QueryType::A], None);
-        let interrupted = Arc::new(AtomicBool::new(false));
+        let (_tx, interrupted) = InterruptHandle::triggered(false);
         let mut total_subdomains = 1u64;
         let mut processed_count = 0u64;
         let mut found_count = 0usize;
@@ -1212,11 +1261,13 @@ mod tests {
             processed_count: &mut processed_count,
             found_count: &mut found_count,
             failed_subdomains: &mut failed_subdomains,
+            retry_cap_warned: false,
             results_output: &mut results_output,
         };
 
-        let generated =
-            run_mutation_phase(&mutator, vec!["api".to_string()], &config, &mut state).await;
+        let generated = run_mutation_phase(&mutator, vec!["api".to_string()], &config, &mut state)
+            .await
+            .unwrap();
 
         pool.shutdown();
         server_task.abort();
@@ -1282,13 +1333,12 @@ mod tests {
         let args = make_subdomain_args(&wl_path, addr, &[]);
         let pool = AsyncResolver::new(Some(1)).await.unwrap();
         let base_ctx = build_subdomain_context(&pool, &args, &[addr], &[QueryType::A], None);
-        let interrupted = Arc::new(AtomicBool::new(true));
+        let (_tx, interrupted) = InterruptHandle::triggered(true);
         let mut found_count = 0usize;
         let mut results_output = None;
 
         let retry_queries = maybe_retry_failed_subdomains(
             &args,
-            &[addr],
             base_ctx.as_ref(),
             vec!["sub".to_string()],
             &interrupted,
@@ -1300,6 +1350,52 @@ mod tests {
 
         pool.shutdown();
         assert_eq!(retry_queries, 0);
-        assert!(interrupted.load(Ordering::SeqCst));
+        assert!(interrupted.is_interrupted());
+    }
+
+    #[tokio::test]
+    async fn test_check_wildcard_ignores_empty_soa_and_fails_over_dead_resolver() {
+        // 1. SOA returning NOERROR with empty answers must NOT trigger wildcard detection.
+        let (soa_addr, soa_task) = spawn_mock_dns_server(|_| (ResultCode::NOERROR, vec![])).await;
+        let wl_path =
+            std::env::temp_dir().join(format!("reccedns_soa_wild_{}.txt", rand::random::<u64>()));
+        std::fs::File::create(&wl_path).unwrap();
+        let _cleanup = FileCleanup(wl_path.clone());
+        let soa_args = make_subdomain_args(&wl_path, soa_addr, &["-q", "SOA", "--no-retry"]);
+        let soa_res = check_wildcard_domain(&soa_args, &[soa_addr], &[QueryType::SOA])
+            .await
+            .unwrap();
+        soa_task.abort();
+        assert_eq!(soa_res, None);
+
+        // 2. Dead first resolver fails over to second live resolver for wildcard probe.
+        let dead_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_socket.local_addr().unwrap();
+        drop(dead_socket);
+
+        let (live_addr, live_task) = spawn_mock_dns_server(|req| {
+            let Some(q) = req.questions.first() else {
+                return (ResultCode::NXDOMAIN, vec![]);
+            };
+            (
+                ResultCode::NOERROR,
+                vec![ResourceRecord {
+                    name: q.name.clone(),
+                    class: 1,
+                    ttl: 60,
+                    data: RData::A(Ipv4Addr::new(198, 51, 100, 42)),
+                }],
+            )
+        })
+        .await;
+
+        let failover_args = make_subdomain_args(&wl_path, live_addr, &["--no-retry"]);
+        let detected =
+            check_wildcard_domain(&failover_args, &[dead_addr, live_addr], &[QueryType::A])
+                .await
+                .unwrap()
+                .expect("Wildcard probe must fail over past dead first resolver");
+        live_task.abort();
+        assert!(detected.contains(&RData::A(Ipv4Addr::new(198, 51, 100, 42))));
     }
 }

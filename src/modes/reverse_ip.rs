@@ -1,10 +1,7 @@
 use std::{
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -12,24 +9,27 @@ use anyhow::Result;
 use colored::Colorize;
 use indicatif::ProgressBar;
 use thiserror::Error;
-use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinSet,
+};
 
 use crate::{
     dns::{
         async_resolver::AsyncResolver,
         error::DnsError,
-        protocol::{DnsPacket, QueryType, RData},
+        protocol::{QueryType, RData, ResourceRecord},
         resolver_selector::ResolverPool,
     },
     io::{
         cli::{self, CommandArgs},
-        interrupt,
+        interrupt::{self, InterruptHandle},
         json::RecceOutput,
         logger,
     },
     log_error, log_info, log_success, log_warn,
     modes::shared_state::{LookupContext, QueryFailure, QueryPlan, recv_batch},
-    network::util::{ipv4_to_ptr, ipv6_to_ptr},
+    network::util::{write_ipv4_ptr, write_ipv6_ptr},
 };
 
 const MAX_IPV4_RANGE_LEN: u64 = 1 << 24;
@@ -37,7 +37,7 @@ const MAX_IPV6_RANGE_LEN: u128 = 1 << 16;
 
 type PtrQueryOutcome = (
     IpAddr,
-    Result<(SocketAddr, DnsPacket), QueryFailure>,
+    Result<(SocketAddr, Vec<ResourceRecord>), QueryFailure>,
     Duration,
 );
 
@@ -45,12 +45,14 @@ struct PtrCollectionState {
     found_count: usize,
     error_count: usize,
     processed_count: u64,
-    total_query_ms: u64,
+    total_query_duration: Duration,
     results_output: Option<RecceOutput>,
 }
 
 pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]) -> Result<()> {
-    let interrupted = interrupt::initialize_interrupt_handler()?;
+    anyhow::ensure!(!dns_resolver_list.is_empty(), "No DNS resolvers available");
+
+    let interrupted = interrupt::initialize_interrupt_handler();
     let target_ips = parse_ip_targets(&cmd_args.target)?;
     let total_ips = u64::try_from(target_ips.len()).unwrap_or(u64::MAX);
 
@@ -76,14 +78,14 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
     let resolver_pool = Arc::new(ResolverPool::for_transport(
         dns_resolver_list.to_vec(),
         cmd_args.use_random,
-        &cmd_args.transport_protocol,
+        cmd_args.transport_protocol,
     ));
     let query_plan = QueryPlan::new(&[QueryType::PTR]);
     let lookup_ctx = Arc::new(
         LookupContext::new(
             async_resolver.clone(),
             resolver_pool,
-            cmd_args.transport_protocol.clone(),
+            cmd_args.transport_protocol,
             cmd_args.delay.clone(),
             query_plan,
             !cmd_args.no_recursion,
@@ -91,9 +93,12 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
         .with_retries(usize::from(!cmd_args.no_retry)),
     );
 
-    let rx = spawn_ptr_workers(target_ips, &lookup_ctx, slot_limit, &interrupted);
+    let (rx, mut workers) = spawn_ptr_workers(target_ips, &lookup_ctx, slot_limit, &interrupted);
     let state =
         collect_ptr_results(rx, cmd_args, total_ips, progress_bar.as_ref(), &interrupted).await;
+
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
 
     if let Some(pb) = progress_bar {
         pb.finish_and_clear();
@@ -106,10 +111,14 @@ pub async fn reverse_ip(cmd_args: &CommandArgs, dns_resolver_list: &[SocketAddr]
             true
         );
         if !cmd_args.no_query_stats && state.processed_count > 0 {
-            let avg = state.total_query_ms / state.processed_count;
+            let count_u32 = u32::try_from(state.processed_count).unwrap_or(u32::MAX);
+            let avg = state
+                .total_query_duration
+                .checked_div(count_u32)
+                .unwrap_or(Duration::ZERO);
             log_info!(format!(
-                "Average query time: {} ms",
-                avg.to_string().bold().bright_yellow()
+                "Average query time: {}",
+                format!("{avg:.2?}").bold().bright_yellow()
             ));
         }
     }
@@ -126,13 +135,14 @@ fn spawn_ptr_workers(
     target_ips: IpTargets,
     lookup_ctx: &Arc<LookupContext>,
     slot_limit: usize,
-    interrupted: &Arc<AtomicBool>,
-) -> mpsc::Receiver<PtrQueryOutcome> {
+    interrupted: &InterruptHandle,
+) -> (mpsc::Receiver<PtrQueryOutcome>, JoinSet<()>) {
     const WORKER_BATCH_SIZE: usize = 8;
 
+    let mut tasks = JoinSet::new();
     if target_ips.is_empty() {
         let (_tx, rx) = mpsc::channel(1);
-        return rx;
+        return (rx, tasks);
     }
 
     let target_count = target_ips.len();
@@ -143,10 +153,10 @@ fn spawn_ptr_workers(
     let work_cap = worker_count.saturating_mul(2).clamp(32, 2048);
     let (work_tx, work_rx) = mpsc::channel(work_cap);
 
-    let feeder_interrupted = Arc::clone(interrupted);
-    tokio::spawn(async move {
+    let feeder_interrupted = interrupted.clone();
+    tasks.spawn(async move {
         for ip in target_ips {
-            if feeder_interrupted.load(Ordering::SeqCst) || work_tx.send(ip).await.is_err() {
+            if feeder_interrupted.is_interrupted() || work_tx.send(ip).await.is_err() {
                 break;
             }
         }
@@ -157,22 +167,26 @@ fn spawn_ptr_workers(
         let work = Arc::clone(&shared_rx);
         let ctx = Arc::clone(lookup_ctx);
         let task_tx = tx.clone();
-        let worker_interrupted = Arc::clone(interrupted);
+        let worker_interrupted = interrupted.clone();
 
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut batch = Vec::with_capacity(WORKER_BATCH_SIZE);
+            let mut ptr_buf = String::with_capacity(72);
             while recv_batch(&work, &mut batch, WORKER_BATCH_SIZE).await {
                 batch.reverse();
                 while let Some(ip) = batch.pop() {
-                    if worker_interrupted.load(Ordering::SeqCst) {
+                    if worker_interrupted.is_interrupted() {
                         return;
                     }
-                    let ptr_name = match ip {
-                        IpAddr::V4(v4) => ipv4_to_ptr(v4),
-                        IpAddr::V6(v6) => ipv6_to_ptr(&v6),
-                    };
+                    match ip {
+                        IpAddr::V4(v4) => write_ipv4_ptr(v4, &mut ptr_buf),
+                        IpAddr::V6(v6) => write_ipv6_ptr(v6, &mut ptr_buf),
+                    }
                     let start = Instant::now();
-                    let result = ctx.execute_query(&ptr_name, QueryType::PTR).await;
+                    let result = ctx
+                        .execute_query(&ptr_buf, QueryType::PTR)
+                        .await
+                        .map(|(resolver, packet)| (resolver, filter_ptr_answers(packet.answers)));
                     let elapsed = start.elapsed();
                     if task_tx.send((ip, result, elapsed)).await.is_err() {
                         return;
@@ -183,7 +197,14 @@ fn spawn_ptr_workers(
     }
     drop(tx);
 
-    rx
+    (rx, tasks)
+}
+
+fn filter_ptr_answers(answers: Vec<ResourceRecord>) -> Vec<ResourceRecord> {
+    answers
+        .into_iter()
+        .filter(|answer| matches!(&answer.data, RData::PTR(_)))
+        .collect()
 }
 
 async fn collect_ptr_results(
@@ -191,13 +212,13 @@ async fn collect_ptr_results(
     cmd_args: &CommandArgs,
     total_ips: u64,
     progress_bar: Option<&ProgressBar>,
-    interrupted: &Arc<AtomicBool>,
+    interrupted: &InterruptHandle,
 ) -> PtrCollectionState {
     let mut state = PtrCollectionState {
         found_count: 0,
         error_count: 0,
         processed_count: 0,
-        total_query_ms: 0,
+        total_query_duration: Duration::ZERO,
         results_output: cmd_args
             .json
             .as_ref()
@@ -205,15 +226,23 @@ async fn collect_ptr_results(
     };
     let mut last_pb_update = Instant::now();
     let mut unrendered_count: u64 = 0;
+    let mut cancel = interrupted.clone();
 
-    while let Some((ip, result, elapsed)) = rx.recv().await {
-        if interrupted.load(Ordering::SeqCst) {
-            if !cmd_args.quiet {
-                logger::clear_line();
-                log_warn!("Interrupted by user");
+    loop {
+        let (ip, result, elapsed) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                if !cmd_args.quiet {
+                    logger::clear_line();
+                    log_warn!("Interrupted by user");
+                }
+                break;
             }
-            break;
-        }
+            item = rx.recv() => match item {
+                Some(v) => v,
+                None => break,
+            }
+        };
 
         handle_ptr_outcome(ip, result, elapsed, cmd_args, &mut state);
         unrendered_count += 1;
@@ -252,23 +281,16 @@ async fn collect_ptr_results(
 
 fn handle_ptr_outcome(
     ip: IpAddr,
-    result: Result<(SocketAddr, DnsPacket), QueryFailure>,
+    result: Result<(SocketAddr, Vec<ResourceRecord>), QueryFailure>,
     elapsed: Duration,
     cmd_args: &CommandArgs,
     state: &mut PtrCollectionState,
 ) {
     state.processed_count += 1;
-    state.total_query_ms = state
-        .total_query_ms
-        .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(0));
+    state.total_query_duration = state.total_query_duration.saturating_add(elapsed);
 
     match result {
-        Ok((resolver, response)) => {
-            let ptr_answers: Vec<crate::dns::protocol::ResourceRecord> = response
-                .answers
-                .into_iter()
-                .filter(|answer| matches!(&answer.data, RData::PTR(_)))
-                .collect();
+        Ok((resolver, ptr_answers)) => {
             if ptr_answers.is_empty() {
                 if !cmd_args.quiet && cmd_args.verbose && !cmd_args.no_print_errors {
                     let msg = if cmd_args.show_resolver {
@@ -290,14 +312,16 @@ fn handle_ptr_outcome(
                     let _ = write!(msg, " [resolver: {}]", resolver.to_string().magenta());
                 }
                 if !cmd_args.no_print_records {
-                    let ptr_records: Vec<String> = ptr_answers
-                        .iter()
-                        .filter_map(|answer| match &answer.data {
-                            RData::PTR(ptr) => Some(logger::sanitize_terminal(ptr).into_owned()),
-                            _ => None,
-                        })
-                        .collect();
-                    let _ = write!(msg, " [{}]", ptr_records.join(", ").cyan());
+                    let mut ptr_list = String::new();
+                    for answer in &ptr_answers {
+                        if let RData::PTR(ptr) = &answer.data {
+                            if !ptr_list.is_empty() {
+                                ptr_list.push_str(", ");
+                            }
+                            ptr_list.push_str(&logger::sanitize_terminal(ptr));
+                        }
+                    }
+                    let _ = write!(msg, " [{}]", ptr_list.cyan());
                 }
                 log_success!(msg);
             }
@@ -361,16 +385,8 @@ pub enum ParseIpError {
 
 enum IpTargets {
     Single(Option<IpAddr>),
-    RangeV4 {
-        current: u32,
-        end: u32,
-        exhausted: bool,
-    },
-    RangeV6 {
-        current: u128,
-        end: u128,
-        exhausted: bool,
-    },
+    RangeV4(std::ops::RangeInclusive<u32>),
+    RangeV6(std::ops::RangeInclusive<u128>),
     List(std::vec::IntoIter<IpAddr>),
 }
 
@@ -378,26 +394,20 @@ impl IpTargets {
     fn remaining(&self) -> usize {
         match self {
             Self::Single(item) => usize::from(item.is_some()),
-            Self::RangeV4 {
-                current,
-                end,
-                exhausted,
-            } => {
-                if *exhausted {
+            Self::RangeV4(range) => {
+                if range.is_empty() {
                     0
                 } else {
-                    usize::try_from(u64::from(*end - *current) + 1).unwrap_or(usize::MAX)
+                    usize::try_from(u64::from(*range.end() - *range.start()) + 1)
+                        .unwrap_or(usize::MAX)
                 }
             }
-            Self::RangeV6 {
-                current,
-                end,
-                exhausted,
-            } => {
-                if *exhausted {
+            Self::RangeV6(range) => {
+                if range.is_empty() {
                     0
                 } else {
-                    usize::try_from((*end - *current).saturating_add(1)).unwrap_or(usize::MAX)
+                    usize::try_from((*range.end() - *range.start()).saturating_add(1))
+                        .unwrap_or(usize::MAX)
                 }
             }
             Self::List(iter) => iter.len(),
@@ -415,38 +425,10 @@ impl Iterator for IpTargets {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Single(item) => item.take(),
-            Self::RangeV4 {
-                current,
-                end,
-                exhausted,
-            } => {
-                if *exhausted {
-                    return None;
-                }
-                let addr = IpAddr::V4(Ipv4Addr::from(*current));
-                if *current == *end {
-                    *exhausted = true;
-                } else {
-                    *current += 1;
-                }
-                Some(addr)
-            }
-            Self::RangeV6 {
-                current,
-                end,
-                exhausted,
-            } => {
-                if *exhausted {
-                    return None;
-                }
-                let addr = IpAddr::V6(Ipv6Addr::from(current.to_be_bytes()));
-                if *current == *end {
-                    *exhausted = true;
-                } else {
-                    *current += 1;
-                }
-                Some(addr)
-            }
+            Self::RangeV4(range) => range.next().map(|n| IpAddr::V4(Ipv4Addr::from(n))),
+            Self::RangeV6(range) => range
+                .next()
+                .map(|n| IpAddr::V6(Ipv6Addr::from(n.to_be_bytes()))),
             Self::List(iter) => iter.next(),
         }
     }
@@ -494,14 +476,10 @@ fn expand_cidr_targets(ip_str: &str, cidr_str: &str) -> Result<IpTargets, ParseI
             if range > 24 {
                 return Err(ParseIpError::CidrPrefixTooSmall);
             }
-            let mask = if cidr == 0 { 0 } else { u32::MAX << range };
+            let mask = u32::MAX << range;
             let start = u32::from(ipv4) & mask;
             let host_max = (1u32 << range) - 1;
-            Ok(IpTargets::RangeV4 {
-                current: start,
-                end: start | host_max,
-                exhausted: false,
-            })
+            Ok(IpTargets::RangeV4(start..=(start | host_max)))
         }
         IpAddr::V6(ipv6) => {
             if cidr > 128 {
@@ -511,14 +489,10 @@ fn expand_cidr_targets(ip_str: &str, cidr_str: &str) -> Result<IpTargets, ParseI
             if range > 16 {
                 return Err(ParseIpError::CidrPrefixTooSmall);
             }
-            let mask = if cidr == 0 { 0 } else { u128::MAX << range };
+            let mask = u128::MAX << range;
             let start = u128::from_be_bytes(ipv6.octets()) & mask;
             let host_max = (1u128 << range) - 1;
-            Ok(IpTargets::RangeV6 {
-                current: start,
-                end: start | host_max,
-                exhausted: false,
-            })
+            Ok(IpTargets::RangeV6(start..=(start | host_max)))
         }
     }
 }
@@ -538,11 +512,7 @@ fn expand_ip_range_targets(start: &str, end: &str) -> Result<IpTargets, ParseIpE
             if diff >= MAX_IPV4_RANGE_LEN {
                 return Err(ParseIpError::RangeTooLarge);
             }
-            Ok(IpTargets::RangeV4 {
-                current: start_num,
-                end: end_num,
-                exhausted: false,
-            })
+            Ok(IpTargets::RangeV4(start_num..=end_num))
         }
         (IpAddr::V6(start_v6), IpAddr::V6(end_v6)) => {
             let start_num = u128::from_be_bytes(start_v6.octets());
@@ -554,11 +524,7 @@ fn expand_ip_range_targets(start: &str, end: &str) -> Result<IpTargets, ParseIpE
             if diff >= MAX_IPV6_RANGE_LEN {
                 return Err(ParseIpError::RangeTooLarge);
             }
-            Ok(IpTargets::RangeV6 {
-                current: start_num,
-                end: end_num,
-                exhausted: false,
-            })
+            Ok(IpTargets::RangeV6(start_num..=end_num))
         }
         _ => Err(ParseIpError::InvalidRange),
     }
@@ -582,6 +548,7 @@ fn expand_ip_range(start: &str, end: &str) -> Result<Vec<IpAddr>, ParseIpError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::protocol::DnsPacket;
 
     #[test]
     fn test_parse_ip_single_ipv4() {
@@ -788,7 +755,7 @@ mod tests {
             "out.json",
         ]);
         let resolver: SocketAddr = "1.1.1.1:53".parse().unwrap();
-        let mut packet = DnsPacket::new();
+        let mut packet = crate::dns::protocol::DnsPacket::new();
         packet.answers.push(crate::dns::protocol::ResourceRecord {
             name: "1.2.0.192.in-addr.arpa".to_string(),
             class: 1,
@@ -800,13 +767,13 @@ mod tests {
             found_count: 0,
             error_count: 0,
             processed_count: 0,
-            total_query_ms: 0,
+            total_query_duration: Duration::ZERO,
             results_output: Some(RecceOutput::new("192.0.2.1".to_string())),
         };
 
         handle_ptr_outcome(
             "192.0.2.1".parse().unwrap(),
-            Ok((resolver, packet)),
+            Ok((resolver, filter_ptr_answers(packet.answers))),
             Duration::from_millis(5),
             &cmd_args,
             &mut state,
@@ -814,7 +781,7 @@ mod tests {
 
         assert_eq!(state.found_count, 0);
         assert_eq!(state.processed_count, 1);
-        assert!(state.results_output.unwrap().results.is_empty());
+        assert_eq!(state.results_output.unwrap().results, Vec::new());
     }
 
     #[test]
@@ -863,5 +830,13 @@ mod tests {
                 "2001:db8::1".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_reverse_ip_rejects_empty_resolvers() {
+        let args =
+            clap::Parser::try_parse_from(["reccedns", "-m", "r", "-t", "192.0.2.1"]).unwrap();
+        let err = reverse_ip(&args, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("No DNS resolvers available"));
     }
 }

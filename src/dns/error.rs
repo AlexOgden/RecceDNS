@@ -1,22 +1,30 @@
+use std::net::SocketAddr;
+
 use thiserror::Error;
 
+use crate::dns::protocol::{ProtocolError, ResultCode};
+
 #[allow(clippy::module_name_repetitions)]
-#[derive(Error, Debug, PartialEq, Eq, Hash)]
+#[derive(Error, Debug)]
 pub enum DnsError {
-    #[error("No records found")]
+    #[error("no records found")]
     NoRecordsFound,
-    #[error("Non-existent domain")]
+    #[error("non-existent domain")]
     NonExistentDomain,
-    #[error("Nameserver Error: {0}")]
-    Nameserver(String),
-    #[error("Network Error: {0}")]
-    Network(String),
-    #[error("Invalid Data: {0}")]
+    #[error("nameserver error ({0:?})")]
+    Nameserver(ResultCode),
+    #[error("{context}: {source}")]
+    Network {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid data: {0}")]
     InvalidData(String),
-    #[error("Protocol Error: {0}")]
-    ProtocolData(String),
-    #[error("Internal Error: {0}")]
+    #[error("protocol error: {0}")]
+    ProtocolData(#[from] ProtocolError),
+    #[error("internal error: {0}")]
     Internal(String),
-    #[error("Resolver Timeout ({0})")]
-    Timeout(String),
+    #[error("resolver timeout ({0})")]
+    Timeout(SocketAddr),
 }

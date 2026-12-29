@@ -34,7 +34,7 @@ Supplying `--mutate-rules` and/or `--mutate-words` automatically enables the mut
 To use the built-in defaults for both rules and words, pass `--mutate`:
 
 ```sh
-reccedns -m s -d 1.1.1.1 -t example.com -w subdomains.txt --mutate
+reccedns -m s -t example.com -w subdomains.txt --mutate
 ```
 
 ### Custom Rules
@@ -77,5 +77,5 @@ Built-in words: `dev`, `staging`, `prod`, `test`, `api`, `v1`, `v2`.
 
 Run with custom rules:
 ```sh
-reccedns -m s -d 1.1.1.1 -t example.com -w subdomains.txt --mutate-rules rules.txt --mutate-words words.txt
+reccedns -m s -t example.com -w subdomains.txt --mutate-rules rules.txt --mutate-words words.txt
 ```

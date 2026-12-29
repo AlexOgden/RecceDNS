@@ -28,6 +28,10 @@ I originally started working on this project to learn Rust, improve on network p
 - Check if domain is using DNSSEC.
 - Check for wildcard domains in subdomain enumeration (filters matching wildcard records, and auto-continues when `--quiet` is enabled or stdin is non-interactive).
 - Check resolver(s) for NXDOMAIN hijacking.
+- Automatic default DNS resolver discovery when `-d` is omitted:
+	- Reads OS IPv4 resolvers (`/etc/resolv.conf` on Linux/macOS; active network adapters on Windows, prioritizing gateway-bearing interfaces).
+	- Automatically falls back to built-in public IPv4 resolvers (`1.1.1.1`, `1.0.0.1`, `8.8.8.8`, `8.8.4.4`, `9.9.9.9`, `149.112.112.112`) if no OS IPv4 resolvers are found or all fail health checks.
+	- Opt out of public fallback for strict internal/OPSEC runs with `--no-public-fallback` or `RECCEDNS_NO_PUBLIC_FALLBACK=true`. Explicitly specified `-d` resolvers never fall back to public resolvers.
 - Support for multiple resolvers.
 	- Read-only thread-local SWRR (sequential) or weighted random selection using EWMA latency (including RTT on valid `NXDOMAIN` / empty replies) and success rate.
 	- Per-resolver in-flight concurrency caps (up to 32 parallel queries on UDP, 4 pooled TCP connections per resolver on TCP) with lock-free GCRA pacing to prevent rate limiting.
@@ -41,7 +45,7 @@ I originally started working on this project to learn Rust, improve on network p
 	- **[Mutation Engine](./mutation_engine.md):** Automatically generate and test subdomain variations (e.g., `api-dev`, `test-api`) using built-in or custom rules and wordlists.
 - SRV enumeration, use a wordlist with the query argument set to SRV to find common SRV records.
 - Reverse IP PTR for a single IPv4/IPv6 address, CIDR notation, range, or comma-separated list (lazily streamed via `IpTargets` without upfront materialization of large ranges, with concurrent lookups, `--json`, and `--quiet` support).
-- Search for subdomains based on Certificate Transparency using `crt.sh` over HTTPS (`-d` optional).
+- Search for subdomains based on Certificate Transparency using `crt.sh` over HTTPS (does not perform DNS queries).
 - Expand TLD enumeration for a given domain on the full IANA TLD list over HTTPS.
 - Coloured output with batched progress reporting across subdomain, reverse IP, and TLD modes.
 - Output results to a JSON file.
@@ -135,7 +139,7 @@ See the [releases](https://github.com/AlexOgden/RecceDNS/releases) page for the 
 |----------|---------------------|-------------|
 | `-m, --mode <MODE>` | `RECCEDNS_MODE` | **Operation mode**. Possible values:<br>• `b`: Basic Enumeration<br>• `s`: Subdomain Enumeration<br>• `r`: Reverse PTR IP<br>• `c`: Certificate Search<br>• `t`: TLD Expansion |
 | `-t, --target <TARGET>` | `RECCEDNS_TARGET` | **Target domain or IP** (validated per mode).<br>• Modes `b`, `s`, `c`, `t`: valid domain name (e.g. `google.com`)<br>• Mode `r`: single IPv4/IPv6, CIDR, range, or comma-separated IP list (e.g. `192.168.2.3`, `192.168.2.0/24`, `2001:db8::/120`, `192.168.2.1-192.168.2.230`, `192.168.0.1,192.168.0.4`) |
-| `-d, --dns-resolvers <DNS_RESOLVERS>` | `RECCEDNS_DNS_RESOLVERS` | **DNS resolver(s)** (IPv4, comma-separated, or file path).<br>Required for modes `b`, `s`, `r`, and `t`; optional for Certificate Search (`c`).<br>Provide a comma-separated list of IPv4 addresses, or a path to a file containing resolvers (one per line and/or CSV). Multiple resolvers can be selected randomly or sequentially (see `-r`).<br>**Custom port:** Append `:<port>` to specify a non-standard port (e.g., `1.1.1.1:5353`). Default port is `53`. |
+| `-d, --dns-resolvers <DNS_RESOLVERS>` | `RECCEDNS_DNS_RESOLVERS` | *(Optional)* **DNS resolver(s)** (IPv4, comma-separated, or file path).<br>When omitted, automatically reads OS IPv4 resolvers (`/etc/resolv.conf` on Linux/macOS, active network adapters on Windows) and falls back to built-in public resolvers (`1.1.1.1`, `1.0.0.1`, `8.8.8.8`, `8.8.4.4`, `9.9.9.9`, `149.112.112.112`) if unavailable (disable fallback via `--no-public-fallback` / `RECCEDNS_NO_PUBLIC_FALLBACK`).<br>Provide a comma-separated list of IPv4 addresses, or a path to a file containing resolvers (one per line and/or CSV). Multiple resolvers can be selected randomly or sequentially (see `-r`).<br>**Custom port:** Append `:<port>` to specify a non-standard port (e.g., `1.1.1.1:5353`). Default port is `53`. |
 | `-p, --protocol <TRANSPORT_PROTOCOL>` | `RECCEDNS_PROTOCOL` | *(Optional)* **Transport protocol** for DNS queries.<br>Values: `UDP` (default), `TCP` |
 | `-w, --wordlist <WORDLIST>` | `RECCEDNS_WORDLIST` | **Path to wordlist**. Required for subdomain enumeration (`s`); optional custom TLD list for TLD expansion (`t`). |
 | `-M, --mutate` | `RECCEDNS_MUTATE` | Enable the subdomain [Mutation Engine](./mutation_engine.md) with built-in default rules and words (`s` mode). |
@@ -145,6 +149,7 @@ See the [releases](https://github.com/AlexOgden/RecceDNS/releases) page for the 
 | `-q, --query-types <QUERY_TYPES>` | `RECCEDNS_QUERY_TYPES` | **Resource record(s) to query**.<br>Values: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `SRV`, `DNSKEY`, `PTR`, `ANY`.<br>Comma-separated list. Default `ANY` expands to `A,AAAA,CNAME,MX,TXT,NS,SOA` in basic mode (`b`) and `A,AAAA` in subdomain (`s`) and TLD (`t`) modes. |
 | `--no-welcome` | `RECCEDNS_NO_WELCOME` | Don't show the welcome ASCII art. |
 | `--no-dns-check` | `RECCEDNS_NO_DNS_CHECK` | Don't check if DNS servers are working before starting. |
+| `--no-public-fallback` | `RECCEDNS_NO_PUBLIC_FALLBACK` | Don't fall back to built-in public DNS resolvers when `-d` is omitted and system resolvers are unavailable (`true`/`false` for env var). Explicitly supplied `-d` resolvers never fall back. |
 | `--no-recursion` | `RECCEDNS_NO_RECURSION` | Set recursion-desired to false in DNS queries. |
 | `--no-retry` | `RECCEDNS_NO_RETRY` | Disable retries: in-query resolver failover (`s`, `t`, `r`), end-of-run retry pass (`s`), and HTTP request retries (`c`, `t`). |
 | `--no-print-records` | `RECCEDNS_NO_PRINT_RECORDS` | Don't print resolved DNS records in `s`, `t`, and `r` modes (show only discovered names/IPs). |
@@ -162,8 +167,21 @@ See the [releases](https://github.com/AlexOgden/RecceDNS/releases) page for the 
 <details>
 <summary>📋 Basic Enumeration</summary>
 
+**Auto-Detected System Resolvers (with Public Fallback)**
+```sh
+reccedns -m b -t github.com
+```
+
+**Explicit Resolver**
 ```sh
 reccedns -m b -d 1.1.1.1 -t github.com
+```
+
+**System Resolvers Only (Disable Public Fallback)**
+```sh
+reccedns -m b -t internal.corp --no-public-fallback
+# or via environment variable:
+RECCEDNS_NO_PUBLIC_FALLBACK=true reccedns -m b -t internal.corp
 ```
 
 </details>
@@ -171,12 +189,12 @@ reccedns -m b -d 1.1.1.1 -t github.com
 <details>
 <summary>🔍 Subdomain Enumeration</summary>
 
-**Default Records (A + AAAA)**
+**Default Records (A + AAAA) with Auto-Detected Resolvers**
 ```sh
-reccedns -m s -d 1.1.1.1 -w .\subdomains-top1million-5000.txt -t github.com
+reccedns -m s -w .\subdomains-top1million-5000.txt -t github.com
 ```
 
-**A (IPv4) Only**
+**Explicit Resolver & A (IPv4) Only**
 ```sh
 reccedns -m s -d 1.1.1.1 -q a -w .\subdomains-top1million-5000.txt -t github.com
 ```
@@ -243,9 +261,9 @@ reccedns -m s -d 8.8.8.8 -w .\combined_names -t github.com -T 4 --no-print-error
 
 Supports concurrent reverse PTR lookups with lazy target streaming (`IpTargets`, avoiding upfront memory allocation on large CIDRs/ranges), `--json`, and `-Q, --quiet` output. Supports both IPv4 (capped at `/8`, `16,777,216` addresses) and IPv6 (capped at `/112`, `65,536` addresses).
 
-**Single IP Address**
+**Single IP Address (Auto-Detected Resolvers)**
 ```sh
-reccedns -m r -d 1.1.1.1 -t 192.168.0.1
+reccedns -m r -t 192.168.0.1
 ```
 
 **CIDR Notation**
@@ -268,7 +286,7 @@ reccedns -m r -d 1.1.1.1 -t 192.168.0.1,192.168.0.3,192.168.1.54
 <details>
 <summary>🔐 Certificate Search</summary>
 
-Queries Certificate Transparency (`crt.sh`) over HTTPS, extracting matching subdomains from both common name (`common_name`) and SAN (`name_value`) entries. Does not require `-d`.
+Queries Certificate Transparency (`crt.sh`) over HTTPS, extracting matching subdomains from both common name (`common_name`) and SAN (`name_value`) entries. Does not perform DNS queries or require resolvers.
 
 ```sh
 reccedns -m c -t github.com
@@ -279,9 +297,9 @@ reccedns -m c -t github.com
 <details>
 <summary>🌐 TLD Expansion</summary>
 
-**Check 'github' with the full list of IANA TLDs**
+**Check 'github' with the full list of IANA TLDs (Auto-Detected Resolvers)**
 ```sh
-reccedns -m t -d 8.8.8.8 -t github.com
+reccedns -m t -t github.com
 ```
 
 **Don't Print the Actual DNS Records**
