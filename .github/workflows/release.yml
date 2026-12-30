@@ -196,7 +196,7 @@ jobs:
             -e CARGO_INCREMENTAL=0 \
             -e CARGO_NET_GIT_FETCH_WITH_CLI=true \
             ${{ matrix.docker_image }} \
-            cargo build --release --locked --target ${{ matrix.target }}
+            sh -ec "rustup toolchain install stable --profile minimal --no-self-update --target ${{ matrix.target }} && cargo +stable build --release --locked --target ${{ matrix.target }}"
 
           sudo chown -R "$(id -u):$(id -g)" target "${HOME}/.cargo"
           cp "target/${{ matrix.target }}/release/reccedns" "${ASSET_NAME}"
