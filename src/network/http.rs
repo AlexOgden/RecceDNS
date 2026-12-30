@@ -19,29 +19,33 @@ const IDLE_POOL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IDLE_PER_HOST: usize = 4;
 const DEFAULT_MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
 
-fn build_https_client() -> Client<HttpsConnector<HttpConnector>, Empty<Bytes>> {
+fn build_https_client() -> Result<Client<HttpsConnector<HttpConnector>, Empty<Bytes>>, HttpError> {
     let mut http = HttpConnector::new();
     // Required so wrap_connector accepts https:// URIs instead of rejecting non-HTTP schemes.
     http.enforce_http(false);
     http.set_connect_timeout(Some(CONNECT_TIMEOUT));
 
     let https = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
+        .map_err(HttpError::TlsConfig)?
         .https_only()
         .enable_http1()
         .wrap_connector(http);
 
-    Client::builder(TokioExecutor::new())
+    Ok(Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(IDLE_POOL_TIMEOUT)
         .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
-        .build(https)
+        .build(https))
 }
 
 #[derive(Error, Debug)]
 pub enum HttpError {
     #[error("invalid URL '{url}': {reason}")]
     InvalidUrl { url: String, reason: String },
+
+    #[error("failed to configure TLS: {0}")]
+    TlsConfig(#[source] rustls::Error),
 
     #[error("failed to build HTTP request: {0}")]
     BuildRequest(#[source] hyper::http::Error),
@@ -70,7 +74,10 @@ impl HttpError {
             Self::Status(status) => {
                 matches!(status.as_u16(), 408 | 429 | 500..=599)
             }
-            Self::InvalidUrl { .. } | Self::BuildRequest(_) | Self::BodyTooLarge { .. } => false,
+            Self::InvalidUrl { .. }
+            | Self::TlsConfig(_)
+            | Self::BuildRequest(_)
+            | Self::BodyTooLarge { .. } => false,
         }
     }
 }
@@ -105,7 +112,7 @@ async fn get_bytes_with_limit(url: &str, max_body_bytes: usize) -> Result<Bytes,
         .body(Empty::<Bytes>::new())
         .map_err(HttpError::BuildRequest)?;
 
-    let client = build_https_client();
+    let client = build_https_client()?;
 
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let response = client

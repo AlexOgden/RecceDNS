@@ -618,6 +618,7 @@ dependencies = [
  "ipconfig",
  "num_enum",
  "rand",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",
