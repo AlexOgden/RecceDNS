@@ -187,12 +187,13 @@ jobs:
           ASSET_NAME="reccedns-${VERSION}-${{ matrix.platform_name }}"
           echo "ASSET_NAME=${ASSET_NAME}" >> "$GITHUB_ENV"
 
-          mkdir -p "${HOME}/.cargo"
+          mkdir -p "${HOME}/.cargo/registry/cache" "${HOME}/.cargo/registry/index" "${HOME}/.cargo/git/db"
           docker run --rm \
             -v "$(pwd)":/home/rust/src \
-            -v "${HOME}/.cargo":/home/rust/cargo \
+            -v "${HOME}/.cargo/registry/cache":/root/.cargo/registry/cache \
+            -v "${HOME}/.cargo/registry/index":/root/.cargo/registry/index \
+            -v "${HOME}/.cargo/git/db":/root/.cargo/git/db \
             -w /home/rust/src \
-            -e CARGO_HOME=/home/rust/cargo \
             -e RUSTUP_HOME=/tmp/rustup \
             -e CARGO_INCREMENTAL=0 \
             -e CARGO_NET_GIT_FETCH_WITH_CLI=true \
