@@ -193,6 +193,7 @@ jobs:
             -v "${HOME}/.cargo":/home/rust/cargo \
             -w /home/rust/src \
             -e CARGO_HOME=/home/rust/cargo \
+            -e RUSTUP_HOME=/tmp/rustup \
             -e CARGO_INCREMENTAL=0 \
             -e CARGO_NET_GIT_FETCH_WITH_CLI=true \
             ${{ matrix.docker_image }} \
